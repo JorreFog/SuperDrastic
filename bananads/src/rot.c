@@ -102,6 +102,7 @@ GLFN(void, glVertexAttribPointer, GLuint, GLint, GLenum, unsigned char, GLsizei,
 GLFN(void, glEnableVertexAttribArray, GLuint) GLFN(void, glDrawArrays, GLenum, GLint, GLsizei) GLFN(void, glFinish, void)
 GLFN(GLenum, glGetError, void) GLFN(void, glDisable, GLenum) GLFN(void, glClear, GLenum)
 GLFN(void, glClearColor, GLfloat, GLfloat, GLfloat, GLfloat)
+GLFN(void, glUniform2f, GLint, GLfloat, GLfloat)
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int drm_fd = -1, ready = 0;
@@ -120,6 +121,17 @@ static const char *vs =
 static const char *fs =
     "precision mediump float;\nvarying vec2 v_texcoord;\nuniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(u_tex, v_texcoord).rgb, 1.0); }\n";
+
+/* render.scale 5..15 (frames wider than 1024, up to 3840x2880, onto a rectangle of ~1440x1080): the texture
+ * coordinates in highp (mediump's 11 bits can't address 1792+ texels), and where a destination pixel covers more
+ * than 2 source texels on an axis an area filter instead of one bilinear tap (which skips texels: aliasing): ku x kv
+ * bilinear taps spread evenly over the pixel's footprint u_foot (texture coordinates), k = ceil(texels / 2) on each
+ * axis, each tap averaging the 2x2 texels around it, the taps averaged. One program per (ku, kv), made when first
+ * needed. Frames up to 1024 wide (render.scale 1..4) keep the program above, as before */
+#define AREA_KMAX 8
+static GLuint area_prog[AREA_KMAX + 1][AREA_KMAX + 1];
+static GLint area_foot[AREA_KMAX + 1][AREA_KMAX + 1];
+static int area_failed;
 
 static GLuint compile(GLenum t, const char *src) {
     GLuint s = glCreateShader(t);
@@ -147,7 +159,7 @@ static int setup(void) {
     G(glUniform1i) G(glGenTextures) G(glDeleteTextures) G(glBindTexture) G(glTexParameteri) G(glActiveTexture)
     G(glGenFramebuffers) G(glDeleteFramebuffers) G(glBindFramebuffer) G(glFramebufferTexture2D) G(glCheckFramebufferStatus)
     G(glViewport) G(glVertexAttribPointer) G(glEnableVertexAttribArray) G(glDrawArrays) G(glFinish) G(glGetError)
-    G(glDisable) G(glClear) G(glClearColor)
+    G(glDisable) G(glClear) G(glClearColor) G(glUniform2f)
 
     /* Mesa's surfaceless platform (a render node) first: no compositor runs while we hold the panels */
     EGLint maj = 0, min = 0;
@@ -185,6 +197,43 @@ static int setup(void) {
     glClearColor(0, 0, 0, 1);
     RLOG("[rotate] GPU pass ready (EGL %d.%d)\n", maj, min);
     return 1;
+}
+
+static GLuint link_prog(const char *vsrc, const char *fsrc) {
+    GLuint v = compile(GL_VERTEX_SHADER, vsrc), f = compile(GL_FRAGMENT_SHADER, fsrc);
+    if (!v || !f) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "a_position");
+    glBindAttribLocation(p, 1, "a_texcoord");
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) { RLOG("[rotate] program link failed\n"); return 0; }
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "u_tex"), 0);
+    return p;
+}
+
+/* with ctx current: the highp program with ku x kv taps (1 x 1: a single bilinear or nearest tap), or 0 */
+static GLuint area(int ku, int kv, GLint *foot) {
+    if (!area_prog[ku][kv] && !area_failed) {
+        char fsrc[1024];
+        snprintf(fsrc, sizeof fsrc,
+                 "precision highp float;\nvarying highp vec2 v_texcoord;\nuniform sampler2D u_tex;\nuniform vec2 u_foot;\n"
+                 "void main() {\n  vec3 c = vec3(0.0);\n"
+                 "  for (int i = 0; i < %d; i++)\n    for (int j = 0; j < %d; j++)\n"
+                 "      c += texture2D(u_tex, v_texcoord + u_foot * vec2((float(i) + 0.5) / %d.0 - 0.5, (float(j) + 0.5) / %d.0 - 0.5)).rgb;\n"
+                 "  gl_FragColor = vec4(c * %.9f, 1.0);\n}\n", ku, kv, ku, kv, 1.0 / (ku * kv));
+        GLuint p = link_prog(vs, fsrc);
+        if (!p) { area_failed = 1; RLOG("[rotate] the %dx%d area filter didn't build: one tap\n", ku, kv); return 0; }
+        area_prog[ku][kv] = p;
+        area_foot[ku][kv] = glGetUniformLocation(p, "u_foot");
+        RLOG("[rotate] %dx%d-tap area filter (highp) for frames larger than their rectangle\n", ku, kv);
+    }
+    *foot = area_foot[ku][kv];
+    return area_prog[ku][kv];
 }
 
 int rot_init(int fd) {
@@ -286,10 +335,31 @@ int rot_draw(const rot_src *s, const rot_dst *d, int rot, int rx, int ry, int rw
         glClear(GL_COLOR_BUFFER_BIT);   /* (black borders; and a tiler then needn't read the old contents back) */
         /* the rectangle in buffer rows (down from the top) is GL's y from -1 */
         glViewport(rx, ry, rw, rh);
-        glUseProgram(prog);
+        GLuint pg = prog;
+        int lin = 0;
+        if (s->w > 1024 || s->h > 1024) {
+            /* render.scale 5..15: highp, and the area filter where a destination pixel covers more than 2 texels.
+             * The pixel's footprint in texture coordinates: one destination pixel along each source axis (turned by
+             * 90 or 270 the rectangle's height runs along the source's u) */
+            const int turned = rot == 90 || rot == 270;
+            const float du = 1.0f / (float)(turned ? rh : rw), dv = 1.0f / (float)(turned ? rw : rh);
+            const float tu = (float)s->w * du, tv = (float)s->h * dv;      /* texels a destination pixel covers */
+            int ku = tu > 2.0f ? (int)(tu / 2.0f + 0.999f) : 1, kv = tv > 2.0f ? (int)(tv / 2.0f + 0.999f) : 1;
+            if (ku > AREA_KMAX) ku = AREA_KMAX;
+            if (kv > AREA_KMAX) kv = AREA_KMAX;
+            GLint foot = -1;
+            const GLuint ap = area(ku, kv, &foot);
+            if (ap) {
+                pg = ap;
+                glUseProgram(pg);
+                glUniform2f(foot, du, dv);
+                lin = ku > 1 || kv > 1;   /* (the taps average texels: linear, whatever kms.rotate_filter says) */
+            }
+        }
+        glUseProgram(pg);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, si->tex);
-        const GLint f = nearest ? GL_NEAREST : GL_LINEAR;
+        const GLint f = nearest && !lin ? GL_NEAREST : GL_LINEAR;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
         /* the corners in (u', v') order: (0,0) (1,0) (0,1) (1,1) */
