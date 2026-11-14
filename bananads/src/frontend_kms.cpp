@@ -1349,14 +1349,17 @@ struct Display {
     std::atomic<bool> shot{false};
     std::string shot_dir, shot_game;
     void take_shot(const Buf& t, const Buf& b) {
-        if (!t.map || !b.map || t.w != b.w || t.h != b.h) return;
+        // (render.widescreen: the top screen wider than the bottom one: the narrower one centred on black)
+        if (!t.map || !b.map || t.h != b.h) return;
+        const uint32_t w = std::max(t.w, b.w);
         std::vector<uint32_t> px[2];
         const Buf* in[2] = {&t, &b};
         for (int i = 0; i < 2; i++) {
-            px[i].resize((size_t)t.w * t.h);
-            for (uint32_t y = 0; y < t.h; y++) row_to32(*in[i], y, &px[i][(size_t)y * t.w], t.w);
+            px[i].assign((size_t)w * t.h, 0);
+            const uint32_t x0 = (w - in[i]->w) / 2;
+            for (uint32_t y = 0; y < t.h; y++) row_to32(*in[i], y, &px[i][(size_t)y * w + x0], in[i]->w);
         }
-        screenshot_save(shot_dir, shot_game, std::move(px[0]), std::move(px[1]), (int)t.w, (int)t.h, [](bool ok, const std::string& name) {
+        screenshot_save(shot_dir, shot_game, std::move(px[0]), std::move(px[1]), (int)w, (int)t.h, [](bool ok, const std::string& name) {
             Log(LogLevel::Info, "[shot] %s: %s\n", ok ? "saved" : "couldn't save", name.c_str());
             bmenu_popup(ok ? "Screenshot saved" : "Screenshot not saved", ok ? name.c_str() : "the card may be full", 2500);
         });
@@ -1753,8 +1756,9 @@ static bool is_menu_button(int code) { return code == BTN_THUMBL || code == KEY_
 // two runs emulate the same frames: their sound compares bit for bit). headless.input's syntax: "<frame>:<keys>[:<frames
 // held>]" separated by commas (or newlines), keys joined by '+' (a b select start right left up down r l x y), held
 // 6 frames unless given; frame 0 = the first frame emulated (after the resume state's load). "save1".."save3" as a
-// key saves the state to that slot at the frame's start. "@<file>" reads the list from a file. OR-ed with the pad's.
-struct KmsPress { long at, len; uint32_t keys; int save; };
+// key saves the state to that slot at the frame's start; "shot" takes F + L2's screenshot (screenshot.dir) of that
+// frame, for a test run nobody watches. "@<file>" reads the list from a file. OR-ed with the pad's.
+struct KmsPress { long at, len; uint32_t keys; int save; bool shot; };
 static std::vector<KmsPress> kms_parse_input(std::string spec) {
     static const char* names[12] = {"a", "b", "select", "start", "right", "left", "up", "down", "r", "l", "x", "y"};
     std::vector<KmsPress> out;
@@ -1773,7 +1777,7 @@ static std::vector<KmsPress> kms_parse_input(std::string spec) {
         size_t c1 = item.find(':');
         if (c1 == std::string::npos) continue;
         size_t c2 = item.find(':', c1 + 1);
-        KmsPress p{atol(item.c_str()), c2 == std::string::npos ? 6 : atol(item.c_str() + c2 + 1), 0, 0};
+        KmsPress p{atol(item.c_str()), c2 == std::string::npos ? 6 : atol(item.c_str() + c2 + 1), 0, 0, false};
         std::string keys = item.substr(c1 + 1, c2 == std::string::npos ? std::string::npos : c2 - c1 - 1);
         size_t k = 0;
         while (k <= keys.size()) {
@@ -1782,6 +1786,7 @@ static std::vector<KmsPress> kms_parse_input(std::string spec) {
             for (int b = 0; b < 12; b++)
                 if (name == names[b]) p.keys |= 1u << b;
             if (name.size() == 5 && name.compare(0, 4, "save") == 0 && name[4] >= '1' && name[4] <= '3') p.save = name[4] - '0';
+            if (name == "shot") p.shot = true;
             if (plus == std::string::npos) break;
             k = plus + 1;
         }
@@ -2481,6 +2486,10 @@ int run_kms(Emu& emu, const Config& cfg) {
                     if (p.save && emu_frames == p.at) {
                         const bool ok = emu.save_state(p.save);
                         Log(LogLevel::Info, "[kms] kms.input: frame %ld state %s slot %d\n", emu_frames, ok ? "saved to" : "NOT saved to", p.save);
+                    }
+                    if (p.shot && emu_frames == p.at) {
+                        dp.shot = true;
+                        Log(LogLevel::Info, "[kms] kms.input: frame %ld screenshot\n", emu_frames);
                     }
                 }
                 emu.set_keys(in_keys.load(std::memory_order_relaxed) | keys);
