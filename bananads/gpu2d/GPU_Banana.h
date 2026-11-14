@@ -317,6 +317,7 @@ private:
     // QStride = N; up to 4x NQJ = NQ, QStride = 1 (every quarter's pointer, as before)
     int NQJ = 4, QStride = 1;
     void EmitANBig(u32* dst, u32 dispcnt, u16 brightness, const u16* display);
+    const u32* const* JobQuarters(const Job& job, const u32** buf) const;   // buf: 15 * 15 pointers
 };
 
 }

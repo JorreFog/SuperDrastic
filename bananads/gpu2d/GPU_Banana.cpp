@@ -1341,6 +1341,16 @@ static const u16* DisplaySource(melonDS::GPU& gpu, u32 line)
     return nullptr;
 }
 
+// a job's 3D quarters as unit A's drawing takes them (null without the hi-res 3D): job.Q3D up to 4x; at render.scale
+// 5..15 the job keeps the N row pointers (NQJ), expanded into buf's N * N quarter pointers
+const u32* const* BananaRenderer::JobQuarters(const Job& job, const u32** buf) const
+{
+    if (!Quarter) return nullptr;
+    if (NQ <= 16) return job.Q3D;
+    for (int q = 0; q < NQ; q++) buf[q] = job.Q3D[q / Sc] + (q % Sc) * 256;
+    return buf;
+}
+
 void BananaRenderer::DrawScanline(u32 line)
 {
     if (!Thread2D)
@@ -1374,7 +1384,8 @@ void BananaRenderer::DrawScanline(u32 line)
         StatInPlace++;
         if (job.Line < 192)
         {
-            static_cast<BananaRenderer2D&>(*Rend2D_A).DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
+            const u32* qx[15 * 15];
+            static_cast<BananaRenderer2D&>(*Rend2D_A).DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], JobQuarters(job, qx));
             if (job.ScreensEnabled)
                 EmitA(job.DstA, job.Regs[0].DispCnt, job.BrightnessA, job.HasDisplay ? job.Display : nullptr, job.Px16);
             else
@@ -1773,14 +1784,8 @@ void BananaRenderer::ExecuteScanline(Job& job, BananaRenderer2D& a, BananaRender
     if (job.Line < 192)
     {
         if (doA && job.WaitRows) WaitRows(QuarterCtx, job.Line, job.RowsGen);
-        if (doA && NQ > 16 && Quarter)
-        {
-            // render.scale 5..15: the job's row pointers (NQJ) as the N * N quarters
-            const u32* q3d[15 * 15];
-            for (int q = 0; q < NQ; q++) q3d[q] = job.Q3D[q / Sc] + (q % Sc) * 256;
-            a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], q3d);
-        }
-        else if (doA) a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
+        const u32* qx[15 * 15];
+        if (doA) a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], JobQuarters(job, qx));
         const u32* srcB = nullptr;
         if (Skipping)
             srcB = DrawBCached(job, b);
