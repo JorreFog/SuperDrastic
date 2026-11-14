@@ -81,6 +81,13 @@
 #include "pacephase.h"
 #include "rot.h"
 
+// DRM_IOCTL_MODE_CLOSEFB (Linux 6.8): a framebuffer's handle closed without taking it off the screen (RMFB, or the
+// file's close, turns off a CRTC whose primary plane shows it). Not in older kernel headers.
+#ifndef DRM_IOCTL_MODE_CLOSEFB
+struct drm_mode_closefb { uint32_t fb_id, pad; };
+#define DRM_IOCTL_MODE_CLOSEFB DRM_IOWR(0xD0, struct drm_mode_closefb)
+#endif
+
 using melonDS::Platform::Log;
 using melonDS::Platform::LogLevel;
 
@@ -199,6 +206,12 @@ struct Display {
     int W = 0, H = 0;         // the panels' mode (kms.rotate: the picture's size, 4:3, on panels of other sizes)
     int cfg_rotate = -1;      // kms.rotate: -1 auto (panels taller than wide are turned 90), 0 never, 90, 180, 270
     bool cfg_rot_nearest = false;  // kms.rotate_filter=nearest: the turned picture's scaling (else linear)
+    // kms.keep_on_quit (BANANADS_KMS_KEEP=1): the panels stay lit with the last picture when BananaDS quits (its
+    // framebuffers closed with CLOSEFB, not removed), for a compositor that was switched away from (a VT switch) and
+    // takes the panels back as they are: no panel off/on cycle at the quit (the AYN Thor's command-mode DSI panel
+    // wedged after many). Off: as before.
+    bool keep_on_quit = false;
+    bool closing_keep = false;
     bool rot_warned = false;
     int fw = 0, fh = 0;       // a DS screen's size at render.scale
     // render.widescreen: the top screen's picture width (Emu::wide_w; its frames are composed into the top screen's
@@ -401,7 +414,10 @@ struct Display {
     void freebuf(Buf& b) {
         if (b.fb && p[0].rot) rot_forget(b.fb);
         if (b.map) munmap(b.map, b.size);
-        if (b.fb) drmModeRmFB(fd, b.fb);
+        if (b.fb && closing_keep) {
+            drm_mode_closefb c{b.fb, 0};
+            if (drmIoctl(fd, DRM_IOCTL_MODE_CLOSEFB, &c)) drmModeRmFB(fd, b.fb);   // (an older kernel: removed)
+        } else if (b.fb) drmModeRmFB(fd, b.fb);
         if (b.handle) {
             drm_mode_destroy_dumb d{};
             d.handle = b.handle;
@@ -1025,6 +1041,7 @@ struct Display {
         cthread_stop();
         gpu_floor(false);
         if (fd < 0) return;
+        closing_keep = keep_on_quit;
         freebufs();
         for (auto& q : p)
             for (auto& b : q.rb) freebuf(b);
@@ -2137,6 +2154,8 @@ int run_kms(Emu& emu, const Config& cfg) {
         const std::string r = cfg.str("kms.rotate", "auto");
         dp.cfg_rotate = r == "auto" ? -1 : (int)strtol(r.c_str(), nullptr, 10);
         dp.cfg_rot_nearest = cfg.str("kms.rotate_filter", "linear") == "nearest";
+        const char* kk = getenv("BANANADS_KMS_KEEP");
+        dp.keep_on_quit = cfg.flag("kms.keep_on_quit", kk && *kk == '1');
     }
     dp.compose = [&emu](uint32_t* d, int pitch, const uint32_t* t) { emu.compose_wide(d, pitch, t); };
     if (!dp.open(top, emu.scale(), emu.wide_w())) {
