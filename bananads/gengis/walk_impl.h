@@ -41,8 +41,11 @@ static inline void wk_wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
  * array 10) written: with edge marking off it keeps what it held. */
 /* the edge heights' reciprocals (WALK_RECIP: DraStic's reciprocal_table, which initialize_video_3d fills, or hr.c's), 0
  * past it as edges_impl.h */
+#ifndef WALK_RECIP_N
+#define WALK_RECIP_N 1024   /* (WALK_RECIP's entries; gx.c's render.scale >= 5: 4096) */
+#endif
 static inline uint32_t wrecip(int32_t i) {
-    const int in = (uint32_t)i < 1024;
+    const int in = (uint32_t)i < WALK_RECIP_N;
     uint32_t v = (WALK_RECIP)[in ? i : 0];
     return in ? v : 0;
 }

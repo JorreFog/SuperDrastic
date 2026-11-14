@@ -46,7 +46,7 @@ typedef uint64_t kern_fn(const kargs_t *, const uint8_t *bs, uint32_t k, uint32_
 #define KV(P, D) extern kern_fn P##v##D##0, P##v##D##1, P##v##D##2, P##v##D##3, P##v##D##4;
 #define KS(P, T) extern kern_fn P##s##T##00, P##s##T##01, P##s##T##10, P##s##T##11;
 #define KALL(P) KT(P, 0) KT(P, 1) KT(P, 2) KV(P, 0) KV(P, 1) KV(P, 2) extern kern_fn P##s000, P##s010; KS(P, 1) KS(P, 2) KS(P, 3) KS(P, 4)
-KALL(rast_kern_) KALL(rast_kern_h)
+KALL(rast_kern_) KALL(rast_kern_h) KALL(rast_kern_x)
 /* [D][T][R][F][B]: B (bilinear) exists for textured variants only */
 #define KR0(P, D, T) { { { &P##D##T##000, &P##D##T##000 }, { &P##D##T##010, &P##D##T##010 } }, \
                        { { &P##D##T##100, &P##D##T##100 }, { &P##D##T##110, &P##D##T##110 } } }
@@ -65,7 +65,8 @@ typedef struct {
       { KR0(P, 2, 0), KR(P, 2, 1), KR(P, 2, 2), KR(P, 2, 3), KR(P, 2, 4) } }, \
     { KVR(P, 0), KVR(P, 1), KVR(P, 2) }, \
     { { { &P##s000, &P##s000 }, { &P##s010, &P##s010 } }, KSR(P, 1), KSR(P, 2), KSR(P, 3), KSR(P, 4) } }
-static const kset_t ksets[2] = { KSET(rast_kern_), KSET(rast_kern_h) };
+/* (rast_kern_x: rast_kern_h with a pass-mask frame for 3840-pixel lines, layout hr 2: render.scale >= 5) */
+static const kset_t ksets[3] = { KSET(rast_kern_), KSET(rast_kern_h), KSET(rast_kern_x) };
 
 int rast_texfilter;             /* 0 nearest (exact), 1 bilinear, 2 sharp bilinear */
 

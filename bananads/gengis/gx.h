@@ -82,6 +82,17 @@ void gx2q_render_unit(const gx_frame *f, unsigned unit, uint32_t *out);
 void gx2q_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
 void gx2e_render_unit(const gx_frame *f, unsigned unit, uint32_t *out);
 void gx2e_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
+/* render.scale 5..15 (gxbig.c, gx.c's GX_BIG): the unit functions, units of 2 DS lines (sub 8: 2 N rows of 256 N,
+ * gx<N>e.c) or 4 (sub 4: 4 N rows, gx<N>q.c, 5x-13x only), 8 or 4 units a frame bin; each row as its pixels N k + j for
+ * j = 0 .. N - 1 (256 each): a DS line's N * N 256-pixel lines are rows N y + q / N, part q % N. Null for anything
+ * else. gx_big_init() before the first (the reciprocal tables) */
+#define GX_BIG_MIN 5
+#define GX_BIG_MAX 15
+#define GX_BRECIP_N 4096
+typedef void gx_unit_fn(const gx_frame *f, unsigned unit, uint32_t *out);
+gx_unit_fn *gx_big_unit(unsigned scale, unsigned sub);
+void gx_big_init(void);
+extern uint32_t gx_brecip[GX_BRECIP_N], gx_brecip_u[GX_BRECIP_N];
 static inline uint32_t gx_expand555(uint32_t c) {   /* BGR555 -> r6 | g6 << 8 | b6 << 16 (5 -> 6 as c*2 + (c != 0)) */
     uint32_t p = (c & 0x1f) | ((c >> 5) & 0x1f) << 8 | ((c >> 10) & 0x1f) << 16;
     return (p << 1) + (((p + 0x1f1f1f) >> 5) & 0x010101);

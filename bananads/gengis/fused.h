@@ -27,7 +27,10 @@ typedef struct {
 } poly_t;
 #define SPO(P, k) ((P)->sps * (k))      /* span array k: 0 W0, 1 dW, 2 Z0, 3 dZ, 4 st, 5 dst, 6 rg, 7 drg, 8 xb, 9 cdb, 10 edges */
 /* the layouts (also for the hi-res pipeline, hr.c): per scale, the span block stride and the context strides */
-typedef struct { unsigned sps, lstride, attr_off, id_off, id_stride, owner_stride, width, lines, hr, hdr_off; } layout_t;
+/* hr: 0 DraStic's exact 2x layout, 1 the hi-res kernel set (rast_kern_h), 2 its twin for lines up to 3840 pixels
+ * (rast_kern_x, render.scale >= 5); recip, recip_u: the reciprocal tables when not DraStic's places (null: ds_base's) */
+typedef struct { unsigned sps, lstride, attr_off, id_off, id_stride, owner_stride, width, lines, hr, hdr_off;
+                 const uint32_t *recip, *recip_u; } layout_t;
 extern const layout_t layout_2x, layout_3x;     /* hdr_off: the context header (sys +0, geom +8, fog used +0x14) */
 /* a batch: lines bs[0..k) of the span block, bin lines line.., at most 512 pixels; id0[l] receives the
  * translucent id of each line's first pixel afterwards (translucent polygons) */

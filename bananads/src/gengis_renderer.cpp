@@ -29,7 +29,7 @@ static inline uint64_t MonoNs() {
 }
 
 GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defer, int scale)
-    : Renderer3D(gpu3D), Scale_(scale >= 2 && scale <= 4 ? scale : 1) {
+    : Renderer3D(gpu3D), Scale_(scale >= 2 && scale <= GX_BIG_MAX ? scale : 1) {
     gx_zva = Zva;
     gx_stats = Stats != 0;
     gx_trim = Trim;
@@ -40,6 +40,14 @@ GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defe
     Sub = Scale_ == 4 && Units ? (Units == 3 ? 8 : Units == 2 ? 4 : 2)
         : Scale_ == 3 && UnitsLow >= 2 ? (UnitsLow == 3 ? 8 : 4) : 1;   // (not 2x: the 2x paths (render.3d_share's rows)
           // take whole bins: units there crashed on the Plus, 2026-11-01)
+    // render.scale 5..15 (gx.c's GX_BIG): units of 2 DS lines (render.gengis_units=3, the default) or 4 (any other
+    // value; 5x-13x only: at 14x and 15x a 4-line unit's 58 or 62 context lines don't fit the walker's span arrays)
+    if (Scale_ >= GX_BIG_MIN) {
+        Sub = Units == 3 || !gx_big_unit((unsigned)Scale_, 4) ? 8 : 4;
+        BigUnit = gx_big_unit((unsigned)Scale_, Sub);
+        gx_big_init();
+        ScrolledX.reset(new uint32_t[(size_t)(Scale_ * Scale_ - 16) * GX_W]);
+    }
     gx_brk3 = Scale_ == 3 && Sub > 1 ? 48 / (int)Sub : 0;   // (the units' lines: 12, 6)
     VbConvOnly = VbWait < 0 ? Scale_ >= 3 : VbWait == 0;
     NU = GX_NBINS * Sub;
@@ -493,6 +501,7 @@ int GengisRenderer3D::Reuse = 1;
 
 
 void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work unit, a frame bin unless Sub > 1)
+    if (BigUnit) { BigUnit(&Frame, b, dst); return; }   // (5x-15x: the unit's own window, gx_ref or not)
     if (Sub > 1 && Scale_ < 4) {   // 3x, 2x units; render.gengis_verify's reference: the unit's part of its whole bin
         if (!gx_ref) {
             if (Scale_ == 3) (Sub == 8 ? gx3e_render_unit : gx3q_render_unit)(&Frame, b, dst);
@@ -791,9 +800,9 @@ void GengisRenderer3D::StatsLine() {
 u32* GengisRenderer3D::GetLine(int line) { return const_cast<u32*>(GetQuarter(line, 0)); }
 
 const u32* GengisRenderer3D::GetQuarter(int line, int q) {
-    u32* sc = Scrolled[q];
+    u32* sc = q < 16 ? Scrolled[q] : &ScrolledX[(size_t)(q - 16) * GX_W];   // (5x-15x: quarters 16..N*N-1)
     if (GPU3D.AbortFrame) {
-        memset(sc, 0, sizeof Scrolled[0]);
+        memset(sc, 0, sizeof Scrolled[0]);   // (a quarter's GX_W words)
         return sc;
     }
     if (line < GX_H) WaitBin((unsigned)line / (GX_BL / Sub));  // (the same bin at 2x: 2 * GX_BL rows a bin)

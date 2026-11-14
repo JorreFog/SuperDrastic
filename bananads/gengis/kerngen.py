@@ -1637,6 +1637,11 @@ def all_kernels():
 all_kernels()                                       # DraStic's layout (the exact 2x path)
 span_layout(0x100); HR = True; PFX = "rast_kern_h"; FRAME = 1296  # the hi-res pipeline (hr.c): lines of 768; 1024 at render.scale=4 (256 + 1024 pass-mask bytes + 16)
 all_kernels()
+# render.scale 5..15 (gx.c's GX_BIG, layout hr 2): the hi-res set again with a frame for lines of up to 3840 pixels
+# (256 + 3840 pass-mask bytes + 16 > 4095: the next frame size an add/sub immediate takes, 2 << 12). The two sets above
+# are generated first and unchanged
+PFX = "rast_kern_x"; FRAME = 8192
+all_kernels()
 e(".section .rodata")
 e(".balign 16")
 e("rast_kern_tail:")
@@ -1660,7 +1665,7 @@ if os.environ.get("KERNSCHED", "1") != "0":
     # pipe()'s loops, as a whole (kernsched.climb_loop(): the steady path from 51: to the jump back)
     for L in (51, 81, 121, 151):
         for k in [k for k, l in enumerate(out) if l == f"{L}:"]:
-            name = next(out[j] for j in range(k, -1, -1) if out[j].startswith("rast_kern_"))   # (rast_kern_[h]DTRFB:)
-            n = PIPE_CLIMB_HOT if (name[len("rast_kern_"):-1].lstrip("h"), L) in PIPE_HOT else PIPE_CLIMB
+            name = next(out[j] for j in range(k, -1, -1) if out[j].startswith("rast_kern_"))   # (rast_kern_[h|x]DTRFB:)
+            n = PIPE_CLIMB_HOT if (name[len("rast_kern_"):-1].lstrip("hx"), L) in PIPE_HOT else PIPE_CLIMB
             kernsched.climb_loop(out, k, out.index(f"\tb {L}b", k) + 1, n)
 open(sys.argv[1] if len(sys.argv) > 1 else "rast_kern.S", "w").write("\n".join(out) + "\n")

@@ -174,6 +174,9 @@ private:
     size_t AbIdx = 0;
     std::chrono::steady_clock::time_point AbNext{};
     std::vector<std::thread> Threads;
+    // render.scale 5..15: the unit function (gx_big_unit) and GetQuarter's scrolled lines for quarters 16..N*N-1
+    gx_unit_fn* BigUnit = nullptr;
+    std::unique_ptr<uint32_t[]> ScrolledX;
 };
 
 // before a savestate: BananaRenderer's 2D thread (render.2d_thread) idle

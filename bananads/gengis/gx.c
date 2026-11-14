@@ -27,7 +27,23 @@
 #ifndef GX_SCALE
 #define GX_SCALE 1
 #endif
-#if GX_SCALE == 2 && defined(GX_EIGHTH)
+/* GX_BIG: render.scale 5..15 (gx5e.c .. gx15q.c, the Thor): the same pipeline at 256 N x 192 N, always in units of 2
+ * DS lines (GX_EIGHTH: 2 N lines) or 4 (GX_QUARTER: 4 N), each walked in its own window (no unsplit bin to be exact
+ * to: a bin of 16 N lines would not fit the 64-line span arrays), named by the file's GX_BIG_NAME; lines up to 3840
+ * pixels: the reciprocal tables to 4096 (gx_brecip), the lazy clear's chunk masks 64-bit, the hi-res kernels with a
+ * pass-mask frame for 3840 pixels (rast_kern_x, layout hr 2), no deferred shading (defer.c's owner buffer is sized
+ * for 4x), and the output rows packed by a generic loop */
+#if GX_SCALE >= 5
+#define GX_BIG 1
+#if !defined(GX_BIG_NAME) || !(defined(GX_EIGHTH) || defined(GX_QUARTER))
+#error "render.scale >= 5: GX_BIG_NAME and GX_EIGHTH or GX_QUARTER"
+#endif
+#else
+#define GX_BIG 0
+#endif
+#if GX_BIG
+#define gx_render_bin GX_BIG_NAME(render_bin)
+#elif GX_SCALE == 2 && defined(GX_EIGHTH)
 #define gx_render_bin gx2e_render_bin
 #elif GX_SCALE == 2 && defined(GX_QUARTER)
 #define gx_render_bin gx2q_render_bin
@@ -66,7 +82,13 @@
 #define GX_SUB 1
 #endif
 #define GX_BL (16 * GX_SCALE / GX_SUB)
-_Static_assert(GX_H / GX_BL == (192 / 16) * GX_SUB, "the bins");  /* (GX_NBINS expands with this file's GX_H, GX_BL) */
+_Static_assert(GX_H / GX_BL == (192 / 16) * GX_SUB, "the bins");
+#if GX_BIG
+/* a bin's context lines (GX_BL + 2) fit the 64-entry span arrays with the walker's overrun (walk_impl.h: up to 7
+ * lines past a chain's last, 8 a step) and the 64-bit shadow line mask: units of 4 DS lines up to 13x only */
+_Static_assert(GX_BL + 2 + 7 <= 64, "a bin's context lines and the walker's overrun fit the 64-entry span arrays");
+_Static_assert(GX_W <= 4096 - 1, "a line's pixels index gx_brecip");
+#endif  /* (GX_NBINS expands with this file's GX_H, GX_BL) */
 
 _Static_assert(offsetof(gx_texture, texels) == 0x10 && offsetof(gx_texture, palette) == 0x18 &&
                offsetof(gx_texture, width) == 0x40 && offsetof(gx_texture, height) == 0x42 &&
@@ -146,12 +168,22 @@ extern uint8_t *gx_sys, *gx_geom;
 
 #define WALK_ARR   GX_SPS
 #define WALK_XMAX  GX_W
+#if GX_BIG
+#define WALK_RECIP gx_brecip
+#define WALK_RECIP_N GX_BRECIP_N
+#else
 #define WALK_RECIP gx_tabs
+#endif
 #define WALK_CAP   1
 #define WALK_HR    1
 #include "walk_impl.h"
 
+#if GX_BIG   /* (the kernels with the 3840-pixel pass-mask frame; the reciprocals to 4096) */
+static const layout_t layout_gx = { GX_SPS, GX_LSTRIDE, GX_ATTR, GX_ID, GX_W, GX_W * 2, GX_W, GX_CL, 2, GX_HDR,
+                                    gx_brecip, gx_brecip_u };
+#else
 static const layout_t layout_gx = { GX_SPS, GX_LSTRIDE, GX_ATTR, GX_ID, GX_W, GX_W * 2, GX_W, GX_CL, 1, GX_HDR };
+#endif
 
 typedef struct {
     uint8_t *ctx;                       /* colour | attributes | translucent ids | header (sys, geom, fog used) */
@@ -182,19 +214,28 @@ static gx_t *gx_get(void) {
  * rear-plane bitmap or deferred shading (eager clear there). */
 #define GX_ZVA(p) __asm__ volatile("dc zva, %0" : : "r"(p) : "memory")
 #define GX_CHUNKS (GX_W / 64)
+#if GX_BIG   /* (up to 60 chunks a line: 64-bit masks) */
+_Static_assert(GX_CHUNKS < 64, "a line's chunk mask");
+typedef uint64_t gx_lzm_t, gx_lzw_t;
+#define GX_CTZ(m) __builtin_ctzll(m)
+#else
 _Static_assert(GX_CHUNKS <= 16, "a line's chunk mask");
-static __thread uint16_t gx_lz[64];     /* per context line: its chunks already cleared */
-static __thread uint16_t gx_lzid[64];   /* the same for the translucent ids (0xff), during the translucent polygons */
+typedef uint16_t gx_lzm_t;
+typedef unsigned gx_lzw_t;
+#define GX_CTZ(m) __builtin_ctz(m)
+#endif
+static __thread gx_lzm_t gx_lz[64];     /* per context line: its chunks already cleared */
+static __thread gx_lzm_t gx_lzid[64];   /* the same for the translucent ids (0xff), during the translucent polygons */
 static __thread int gx_lzid_on;
 static __thread int gx_lazy_on;         /* this bin is cleared lazily */
 static __thread uint32_t gx_lz_col, gx_lz_att;
 
-static void gx_clear_chunks(gx_t *H, unsigned l, unsigned need) {
+static void gx_clear_chunks(gx_t *H, unsigned l, gx_lzw_t need) {
     uint32_t *col = (uint32_t *)H->ctx + l * GX_W, *att = (uint32_t *)(H->ctx + GX_ATTR) + l * GX_W;
     const uint32x4_t c = vdupq_n_u32(gx_lz_col), a = vdupq_n_u32(gx_lz_att);
-    gx_lz[l] |= (uint16_t)need;
+    gx_lz[l] |= (gx_lzm_t)need;
     while (need) {
-        const unsigned k = (unsigned)__builtin_ctz(need);
+        const unsigned k = (unsigned)GX_CTZ(need);
         need &= need - 1;
         for (unsigned i = k * 64; i < k * 64 + 64; i += 16) {
             if (gx_zva) { GX_ZVA(col + i); GX_ZVA(att + i); }
@@ -209,15 +250,15 @@ static void gx_lazy_spans(gx_t *H, const uint8_t *sp, unsigned line0, int nl) {
         const unsigned X = *(const uint16_t *)(sp + 8 * GX_SPS + 4 * k), C = *(const uint16_t *)(sp + 9 * GX_SPS + 4 * k);
         if (!C) continue;
         const unsigned lo = X > 16 ? (X - 16) >> 6 : 0, e = X + C + 32, hi = (e < GX_W ? e : GX_W - 1) >> 6;
-        const unsigned r = (unsigned)((2u << hi) - (1u << lo)), m = r & ~(unsigned)gx_lz[line0 + k];
+        const gx_lzw_t r = (gx_lzw_t)(((gx_lzw_t)2 << hi) - ((gx_lzw_t)1 << lo)), m = r & ~(gx_lzw_t)gx_lz[line0 + k];
         if (m) gx_clear_chunks(H, line0 + k, m);
         if (gx_lzid_on) {
-            unsigned mi = r & ~(unsigned)gx_lzid[line0 + k];
-            gx_lzid[line0 + k] |= (uint16_t)mi;
+            gx_lzw_t mi = r & ~(gx_lzw_t)gx_lzid[line0 + k];
+            gx_lzid[line0 + k] |= (gx_lzm_t)mi;
             uint8_t *id = H->ctx + GX_ID + (line0 + k) * GX_W;
             const uint8x16_t ff = vdupq_n_u8(0xff);
             while (mi) {
-                const unsigned c = (unsigned)__builtin_ctz(mi);
+                const unsigned c = (unsigned)GX_CTZ(mi);
                 mi &= mi - 1;
                 vst1q_u8(id + 64 * c, ff); vst1q_u8(id + 64 * c + 16, ff); vst1q_u8(id + 64 * c + 32, ff); vst1q_u8(id + 64 * c + 48, ff);
             }
@@ -227,7 +268,7 @@ static void gx_lazy_spans(gx_t *H, const uint8_t *sp, unsigned line0, int nl) {
 /* the chunks not cleared yet, of lines l0..l1 (before the resolve and the output read them) */
 static void gx_lazy_finish(gx_t *H, unsigned l0, unsigned l1) {
     for (unsigned l = l0; l <= l1; l++) {
-        const unsigned m = ((1u << GX_CHUNKS) - 1) & ~(unsigned)gx_lz[l];
+        const gx_lzw_t m = (((gx_lzw_t)1 << GX_CHUNKS) - 1) & ~(gx_lzw_t)gx_lz[l];
         if (m) gx_clear_chunks(H, l, m);
     }
 }
@@ -396,7 +437,7 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
     const unsigned bin_top = hy0 ? hy0 - 1 : 0;
     unsigned bin_bot = hy0 + GX_BL + 1;
     if (bin_bot > GX_H) bin_bot = GX_H;
-#if defined(GX_QUARTER) || defined(GX_EIGHTH)
+#if (defined(GX_QUARTER) || defined(GX_EIGHTH)) && !GX_BIG
     /* the walk window: the 32-line bin's at 4x, the whole frame bin's at 3x (48 lines) and 2x (32): the spans are the
      * unsplit bins' */
 #define GX_WB (GX_SCALE == 4 ? 32 : 16 * GX_SCALE)
@@ -406,7 +447,11 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
 #else
     const unsigned wtop = bin_top, wbot = bin_bot;
 #endif
+#if GX_BIG
+    const int defer = 0;                                            /* (defer.c's owner buffer: up to 4x) */
+#else
     const int defer = gx_defer && !gx_ref;
+#endif
     gx_lazy_on = gx_lazy && !gx_ref && !defer && !(f->d3 & (1u << 14));
     if (gx_lazy_on) {
         memset(gx_lz, 0, sizeof gx_lz);
@@ -488,6 +533,18 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
             vst1q_u32(t + i / 3, vandq_u32(v.val[2], m));
         }
     }
+#elif GX_BIG
+    /* each row as its pixels N k + j for j = 0 .. N - 1 (GX_W / N = 256 each): the 2D compositor's N * N 256-pixel
+     * lines of a DS line (render.scale 5..15; scalar, correctness first) */
+    for (int l = 0; l < GX_BL; l++) {
+        const uint32_t *r = res + l * GX_W;
+        uint32_t *o0 = out + l * GX_W;
+        for (int j = 0; j < GX_SCALE; j++) {
+            uint32_t *o = o0 + j * (GX_W / GX_SCALE);
+            for (int k = 0; k < GX_W / GX_SCALE; k++) o[k] = r[GX_SCALE * k + j] & 0x1f3f3f3fu;
+        }
+    }
+    (void)m;
 #else
     /* each row as its even pixels, then its odd ones: the 2D compositor's four 256-pixel lines of a DS line */
     for (int l = 0; l < GX_BL; l++) {
@@ -518,7 +575,9 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
 void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out) {
     for (unsigned s = 0; s < GX_SUB; s++) gx_render_sub(f, bin * GX_SUB + s, out + s * GX_BL * GX_W);
 }
-#if GX_SCALE == 4 && defined(GX_EIGHTH)
+#if GX_BIG
+void GX_BIG_NAME(render_unit)(const gx_frame *f, unsigned unit, uint32_t *out) { gx_render_sub(f, unit, out); }
+#elif GX_SCALE == 4 && defined(GX_EIGHTH)
 void gx4e_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_render_sub(f, unit, out); }
 #elif GX_SCALE == 4 && defined(GX_QUARTER)
 void gx4q_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_render_sub(f, unit, out); }

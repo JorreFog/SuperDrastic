@@ -376,7 +376,8 @@ int f_run(const layout_t *L, uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_
     P.dmode = dmode; P.owner = dmode ? defer_owner() : 0; P.idx = idx;
     if (!(flags & 2) && P.A <= P.aref) return 0;
     P.toon = P.geom + 0x99cc;
-    P.recip = (const uint32_t *)(ds_base + DS_RECIP); P.recip_u = (const uint32_t *)(ds_base + DS_RECIP_U);
+    if (L->recip) { P.recip = L->recip; P.recip_u = L->recip_u; }  /* (render.scale >= 5: gx_brecip, to 4096) */
+    else { P.recip = (const uint32_t *)(ds_base + DS_RECIP); P.recip_u = (const uint32_t *)(ds_base + DS_RECIP_U); }
     P.K = (flags & 8) ? U32(v0, 0) : (uint32_t)U16(v0, 8) << 9;
     if (flags & 2) {
         P.tex = PTR(poly, 0x10);
