@@ -30,6 +30,9 @@ static inline uint64_t MonoNs() {
 
 GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defer, int scale)
     : Renderer3D(gpu3D), Scale_(scale >= 2 && scale <= 4 ? scale : 1) {
+    if (WideReq && Scale_ <= 2) Lw_ = GX_WIDE_PX;
+    else if (WideReq)
+        Platform::Log(Platform::LogLevel::Warn, "[gengis] render.widescreen: not at %dx (1x and 2x only): off\n", Scale_);
     gx_zva = Zva;
     gx_stats = Stats != 0;
     gx_trim = Trim;
@@ -55,8 +58,8 @@ GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defe
     if (threads < 0) threads = 0;
     Active = WakeN < 1 ? 1 : WakeN;
     for (int i = 0; i < threads; i++) Threads.emplace_back([this, i] { Worker(i); });
-    Platform::Log(Platform::LogLevel::Info, "[gengis] Gengis Engine at %dx, %d render threads%s\n", Scale_, threads,
-                  defer ? ", deferred shading" : "");
+    Platform::Log(Platform::LogLevel::Info, "[gengis] Gengis Engine at %dx, %d render threads%s%s\n", Scale_, threads,
+                  defer ? ", deferred shading" : "", Wide() ? ", wide 3D layer (render.widescreen)" : "");
 }
 
 GengisRenderer3D::~GengisRenderer3D() {
@@ -490,6 +493,7 @@ int GengisRenderer3D::TexInval = 1;
 int GengisRenderer3D::Zva = 1;
 int GengisRenderer3D::Trim = 1;
 int GengisRenderer3D::Reuse = 1;
+int GengisRenderer3D::WideReq = 0;
 
 
 void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work unit, a frame bin unless Sub > 1)
@@ -500,7 +504,7 @@ void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work un
             return;
         }
         static thread_local std::vector<uint32_t> h;
-        const size_t n = (size_t)GX_BL * GX_W * Scale_ * Scale_ / Sub;
+        const size_t n = (size_t)GX_BL * Lw_ * Scale_ * Scale_ / Sub;
         h.resize(Sub * n);
         (Scale_ == 3 ? gx3_render_bin : gx2_render_bin)(&Frame, b / Sub, h.data());
         memcpy(dst, h.data() + (b % Sub) * n, n * sizeof(uint32_t));
@@ -523,6 +527,7 @@ void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work un
         memcpy(dst, h.data() + (b & 1) * n, n * sizeof(uint32_t));
     }
     else if (Sub > 1) gx4_render_unit(&Frame, b, dst);
+    else if (Lw_ != GX_W) (Scale_ == 2 ? gxw2_render_bin : gxw1_render_bin)(&Frame, b, dst);   // (render.widescreen)
     else if (Scale_ == 2) gx2_render_bin(&Frame, b, dst);
     else if (Scale_ == 3) gx3_render_bin(&Frame, b, dst);
     else if (Scale_ == 4) gx4_render_bin(&Frame, b, dst);
@@ -551,7 +556,7 @@ bool GengisRenderer3D::RenderOne(bool emu) {
         ConvDone.wait(l, [&] { return Converted.load(std::memory_order_acquire) == 2; });
     }
     const uint64_t b0 = Stats ? ThreadNs() : 0;
-    const size_t un = (size_t)GX_BL * GX_W * Scale_ * Scale_ / Sub;   // a unit's words
+    const size_t un = (size_t)GX_BL * Lw_ * Scale_ * Scale_ / Sub;   // a unit's words
     if (BinReuse[b / Sub] && Reuse != 2) {  // (render.gengis_reuse: the same inputs as the last rendered frame's bin, BinKeys)
         const size_t n = un;
         memcpy(Out + b * n, LastOut + b * n, n * sizeof(uint32_t));
@@ -679,6 +684,7 @@ void GengisRenderer3D::RenderFrame() {
     const uint64_t w0 = Stats ? MonoNs() : 0;
     WaitAll();  // the last frame's bins read VRAM and the polygons: done before either changes
     if (Stats) StWaitNs += MonoNs() - w0;
+    Shown = Out;   // (render.widescreen: the 3D frame lines 0-191 of the DS frame now ending showed, all drawn)
     if (Crc && Gen && Out) {
         // render.gengis_crc: the finished frame's 3D layer (all its rows) as a CRC-32C, folded per 60 rendered frames
         // into a log line (a deterministic run, e.g. mkbench's scripted input, gives the same lines at the same
@@ -789,6 +795,13 @@ void GengisRenderer3D::StatsLine() {
 }
 
 u32* GengisRenderer3D::GetLine(int line) { return const_cast<u32*>(GetQuarter(line, 0)); }
+
+const u32* GengisRenderer3D::WideLine(int line) const {
+    if (!Shown) return nullptr;
+    if (line < 0) line = 0;
+    if (line >= GX_H) line = GX_H - 1;
+    return Shown + (size_t)line * Scale_ * Scale_ * Lw_;
+}
 
 const u32* GengisRenderer3D::GetQuarter(int line, int q) {
     u32* sc = Scrolled[q];

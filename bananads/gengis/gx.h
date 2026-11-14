@@ -12,6 +12,11 @@ extern "C" {
 #define GX_H 192
 #define GX_BL 16            /* lines a bin (at 1x) */
 #define GX_NBINS (GX_H / GX_BL)
+/* render.widescreen: the wide 3D layer's lines (gxw1.c, gxw2.c), GX_WIDE_PX 1x pixels with the DS's 256 at GX_WIDE_PAD:
+ * room for a 16:9 view (341.3 pixels, GPU3D::SetWide(4, 3, GX_WIDE_PAD)); a multiple of 64 at every scale (the
+ * resolve's steps, the lazy clear's chunks) */
+#define GX_WIDE_PX 384
+#define GX_WIDE_PAD ((GX_WIDE_PX - 256) / 2)
 
 /* a polygon as the rasterizer takes it */
 typedef struct {
@@ -82,6 +87,10 @@ void gx2q_render_unit(const gx_frame *f, unsigned unit, uint32_t *out);
 void gx2q_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
 void gx2e_render_unit(const gx_frame *f, unsigned unit, uint32_t *out);
 void gx2e_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
+/* render.widescreen (gxw1.c, gxw2.c): gx_render_bin and gx2_render_bin with GX_WIDE_PX-pixel lines (rows of
+ * scale * GX_WIDE_PX, laid out as theirs: at 2x each row's even pixels, then its odd ones, GX_WIDE_PX each) */
+void gxw1_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
+void gxw2_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
 static inline uint32_t gx_expand555(uint32_t c) {   /* BGR555 -> r6 | g6 << 8 | b6 << 16 (5 -> 6 as c*2 + (c != 0)) */
     uint32_t p = (c & 0x1f) | ((c >> 5) & 0x1f) << 8 | ((c >> 10) & 0x1f) << 16;
     return (p << 1) + (((p + 0x1f1f1f) >> 5) & 0x010101);

@@ -1,0 +1,79 @@
+From: JorreFog <JorreFog@users.noreply.github.com>
+Subject: [PATCH] GPU3D: render.widescreen, a wider view (WideMelon's idea): clip x squeezed, the viewport spread back
+
+GPU3D::SetWide(num, den, off): every vertex's clip-space x (and BOX_TEST's box) times den/num, so the clipper and
+BOX_TEST keep num/den times as much of the scene; the viewport transform spreads the screen x back by num/den around
+the viewport's centre and moves it off pixels right, into a 3D layer 256 + 2 * off pixels wide (BananaDS's Gengis
+renders it). num 0 (the default): off, every value as before. POS_TEST is left as it was.
+---
+diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -1381,6 +1381,7 @@ __attribute__((noinline)) void GPU3D::SubmitPolygonBodyT() noexcept
+                     vtx->FinalPosition[1] = ((u32)(qy >> 4) + Viewport[3]) & 0xFF;
+                     vtx->HiresPosition[0] = (u32)(qx + (Viewport[0] << 4)) & 0x1FFF;
+                     vtx->HiresPosition[1] = (u32)(qy + (Viewport[3] << 4)) & 0xFFF;
++                    if (WideNum) WidenScreenX(vtx);
+                     continue;
+                 }
+             }
+@@ -1427,6 +1428,7 @@ __attribute__((noinline)) void GPU3D::SubmitPolygonBodyT() noexcept
+ 
+             vtx->HiresPosition[0] = posX & 0x1FFF;
+             vtx->HiresPosition[1] = posY & 0xFFF;
++            if (WideNum) WidenScreenX(vtx);
+         }
+     }
+ 
+@@ -1924,6 +1926,9 @@ __attribute__((no_stack_protector)) void GPU3D::SubmitVertexBody() noexcept
+     vertextrans->Position[3] = (vertex[0]*ClipMatrix[3] + vertex[1]*ClipMatrix[7] + vertex[2]*ClipMatrix[11] + vertex[3]*ClipMatrix[15]) >> 12;
+     }
+ 
++    if (WideNum)   // render.widescreen: the clipper keeps WideNum/WideDen times as much x (SetWide)
++        vertextrans->Position[0] = (s32)(((s64)vertextrans->Position[0] * WideDen) / WideNum);
++
+     // this probably shouldn't be.
+     // the way color is handled during clipping needs investigation. TODO
+     vertextrans->Color[0] = (VertexColor[0] << 12) + 0xFFF;
+@@ -2156,6 +2161,8 @@ void GPU3D::BoxTest(const u32* params) noexcept
+         cube[i].Position[1] = ((s64)x*ClipMatrix[1] + (s64)y*ClipMatrix[5] + (s64)z*ClipMatrix[9] + (s64)0x1000*ClipMatrix[13]) >> 12;
+         cube[i].Position[2] = ((s64)x*ClipMatrix[2] + (s64)y*ClipMatrix[6] + (s64)z*ClipMatrix[10] + (s64)0x1000*ClipMatrix[14]) >> 12;
+         cube[i].Position[3] = ((s64)x*ClipMatrix[3] + (s64)y*ClipMatrix[7] + (s64)z*ClipMatrix[11] + (s64)0x1000*ClipMatrix[15]) >> 12;
++        if (WideNum)   // render.widescreen: a box in the wider view is visible (SetWide)
++            cube[i].Position[0] = (s32)(((s64)cube[i].Position[0] * WideDen) / WideNum);
+     }
+ 
+     // front face (-Z)
+diff --git a/src/GPU3D.h b/src/GPU3D.h
+--- a/src/GPU3D.h
++++ b/src/GPU3D.h
+@@ -127,6 +127,29 @@ public:
+     void SetRenderXPos(u16 xpos, u16 mask) noexcept;
+     [[nodiscard]] u16 GetRenderXPos() const noexcept { return RenderXPos; }
+ 
++    // BananaDS render.widescreen (WideMelon's idea): the view WideNum/WideDen times as wide. The clip-space x of every
++    // vertex (and of BOX_TEST's box) is multiplied by WideDen/WideNum, so the clipper and BOX_TEST keep what lies
++    // that much further out; the viewport transform then spreads x back by WideNum/WideDen around the viewport's
++    // centre and moves it WideOff pixels right, into a 3D layer of 256 + 2 * WideOff pixels whose middle 256 are the
++    // DS's screen. WideNum 0: off (the DS's view, every value as without this). Not hardware state: set by the
++    // frontend, not saved, not reset; set it between frames.
++    void SetWide(s32 num, s32 den, s32 off) noexcept
++    {
++        WideNum = num > 0 && den > 0 ? num : 0;
++        WideDen = den;
++        WideOff = off;
++    }
++    s32 WideNum = 0, WideDen = 1, WideOff = 0;
++    // a transformed vertex's screen x (FinalPosition, HiresPosition) spread back out (SetWide)
++    void WidenScreenX(Vertex* vtx) const noexcept
++    {
++        const s32 c = (s32)((Viewport[0] << 4) + (Viewport[4] << 3));   // the viewport's centre (1/16 pixels)
++        const s32 rel = (s32)(vtx->HiresPosition[0] & 0x1FFF) - c;
++        const s32 x = (s32)(((s64)rel * WideNum) / WideDen) + c + (WideOff << 4);
++        vtx->HiresPosition[0] = (u32)x & 0x1FFF;
++        vtx->FinalPosition[0] = ((u32)x >> 4) & 0x1FF;
++    }
++
+     void WriteToGXFIFO(u32 val) noexcept;
+ 
+     u8 Read8(u32 addr) noexcept;

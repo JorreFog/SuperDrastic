@@ -28,6 +28,10 @@ bool rom_unmap(uint8_t* rom);  // a ROM Emu::load_rom mapped: unmapped, true (me
 
 namespace bananads {
 
+class GengisRenderer3D;
+// render.widescreen_list (emu.cpp): a game code's line in the list: 1 16:9, -1 off, 0 not listed; note: its comment
+int widescreen_mode(const std::string& path, const std::string& code, std::string* note = nullptr);
+
 // DS buttons as melonDS's key mask wants them (bit set = pressed; Emu inverts).
 enum Key : uint32_t {
     KeyA = 1 << 0, KeyB = 1 << 1, KeySelect = 1 << 2, KeyStart = 1 << 3,
@@ -73,6 +77,12 @@ public:
     // with rows packed, only ever written; top() and bottom() then return them once the frame is finished. Set
     // between frames. False when the renderer can't (only the Banana 2D engine's can); null, null: back to its own.
     bool draw_into(uint32_t* top, uint32_t* bottom);
+    // render.widescreen (emu.cpp): the top screen's picture width in render.scale pixels while the wide 3D view is on
+    // (16:9, 192 * scale rows), else 0. compose_wide writes that picture into dst (pitch in pixels): the DS screen
+    // `top` (256 * scale pixels a row, as top()) in the middle, and beside it the 3D layer's wider view (when unit A
+    // shows the 3D layer on the top screen; else black). After run_frame, before the next one
+    int wide_w() const { return wide_w_; }
+    void compose_wide(uint32_t* dst, int pitch, const uint32_t* top) const;
     // render.2d_out_skip: the frontend wrote into a buffer draw_into was given (overlay, copy, new buffer)
     void output_touched(const void* buf);
     void output_touched_rows(const void* buf, int row0, int row1);   // ...only these DS lines of it (0..192)
@@ -185,6 +195,10 @@ private:
     bool shut_ = false;  // shutdown() done
     bool local_ = false;
     int scale_ = 1;
+    GengisRenderer3D* gengis_ = nullptr;   // (render.widescreen's 3D layer)
+    int wide_w_ = 0, wide_x0_ = 0;         // render.widescreen: the picture's width, its left edge in the wide layer
+    mutable std::vector<uint32_t> wing_;   // ...the last scene's wings (compose_wide holds them a frame)
+    mutable int wing_age_ = 1;
     melonDS::BananaRenderer* banana_ = nullptr;  // the renderer, when it's the Banana 2D engine's
     std::unique_ptr<uint8_t[]> save_copy_;
     uint32_t save_len_ = 0;

@@ -36,6 +36,17 @@ public:
     void RestartFrame() override {}
     melonDS::u32* GetLine(int line) override;  // at 2x (3x): quarter 0 of the line
     int Scale() const { return Scale_; }
+    // render.widescreen (set before construction): 1 renders the wide 3D layer (gxw*.c: lines of GX_WIDE_PX pixels at
+    // 1x, the DS's 256 in their middle; GPU3D::SetWide gives it the wider view). Only at 1x and 2x (Wide() says
+    // whether it took). The 2D side reads the middle (QuarterRow), as without
+    static int WideReq;
+    bool Wide() const { return Lw_ != GX_W; }
+    // DS line `line` of the 3D frame the DS frame that just ended showed (RenderFrame at its line 215 made it
+    // Shown, its bins all drawn), in the wide layer: Scale_ rows of Scale_ * GX_WIDE_PX pixels, every row as its
+    // pixels s k + p for p = 0..Scale_-1 in turn (GX_WIDE_PX each), r6 | g6 << 8 | b6 << 16 | a5 << 24. Valid after
+    // run_frame until the next frame's line 215 (which renders into the other buffer only once more); null before
+    // any frame
+    const melonDS::u32* WideLine(int line) const;
     // the game's DISP3DCNT bits the picture may use (render.edge_marking, render.fog): the others are cleared
     // before the rasterizer sees them
     static void SetEffects(bool edge_marking, bool fog) {
@@ -98,6 +109,8 @@ public:
     // render's: those go into the other buffer). The emulator's thread then waits for the frame only at VBlank.
     const melonDS::u32* QuarterRow(int line, int q) const {
         if (line >= GX_H) line = GX_H - 1;
+        if (Lw_ != GX_W)   // (render.widescreen: the DS screen's 256 pixels in the middle of each wide line)
+            return Out + (Scale_ * line + q / Scale_) * Scale_ * Lw_ + (q % Scale_) * Lw_ + GX_WIDE_PAD;
         if (Scale_ >= 3) return Out + (Scale_ * line + q / Scale_) * Scale_ * GX_W + (q % Scale_) * GX_W;  // (3x, 4x: 9, 16)
         return Scale_ == 2 ? Out + (2 * line + (q >> 1)) * 2 * GX_W + (q & 1) * GX_W : Out + line * GX_W;
     }
@@ -145,12 +158,14 @@ private:
     std::vector<uint32_t> YRange;  // Frame.yr
     gx_frame Frame{};
     int Scale_;
+    unsigned Lw_ = GX_W;   // a 1x line's pixels in Out (GX_W; GX_WIDE_PX with render.widescreen)
     // two frames' rows, alternated by each frame rendered: a frame's stay as they are through the next frame's
     // rendering, so the 2D thread can read them (QuarterRows) until the frame's end without a wait at the next start
     // (64-byte aligned, Scale_^2 * GX_H * GX_W each: 1x GX_H lines of GX_W; 2x gx2_render_bin's rows; 3x gx3's)
     uint32_t* OutBuf[2] = {};
     uint32_t* Out = nullptr;                           // the frame being rendered or shown
-    size_t OutWords() const { return (size_t)GX_H * GX_W * Scale_ * Scale_; }
+    const uint32_t* Shown = nullptr;                   // (render.widescreen) Out as the last RenderFrame found it
+    size_t OutWords() const { return (size_t)GX_H * Lw_ * Scale_ * Scale_; }
     alignas(16) uint32_t Scrolled[16][GX_W];
 
     // the frame's bins: claimed by the workers (and by the emulator's thread while it waits for one)
@@ -208,6 +223,7 @@ public:
     }
     void PostSavestate() override { Resync2D(this); }
     void SetRenderSettings(melonDS::RendererSettings&) override {}
+    GengisRenderer3D* Gengis() { return static_cast<GengisRenderer3D*>(this->Rend3D.get()); }
 };
 using GengisSoftRenderer = GengisRendererOn<melonDS::SoftRenderer>;
 #ifdef BANANADS_2D

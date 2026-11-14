@@ -27,7 +27,20 @@
 #ifndef GX_SCALE
 #define GX_SCALE 1
 #endif
-#if GX_SCALE == 2 && defined(GX_EIGHTH)
+/* GX_WIDE (gxw1.c, gxw2.c): render.widescreen's wide 3D layer, GX_WIDE_PX-pixel lines (gx.h) as gxw<scale>_render_bin.
+ * GX_OWNER: the one file (gx.c) that defines the shared tables and globals */
+#ifdef GX_WIDE
+#define GX_OWNER 0
+#define GX_WNAME_(s) gxw##s##_render_bin
+#define GX_WNAME(s) GX_WNAME_(s)
+#define gx_render_bin GX_WNAME(GX_SCALE)
+#elif GX_SCALE == 1
+#define GX_OWNER 1
+#else
+#define GX_OWNER 0
+#endif
+#if defined(GX_WIDE)
+#elif GX_SCALE == 2 && defined(GX_EIGHTH)
 #define gx_render_bin gx2e_render_bin
 #elif GX_SCALE == 2 && defined(GX_QUARTER)
 #define gx_render_bin gx2q_render_bin
@@ -51,7 +64,13 @@
 #undef GX_W
 #undef GX_H
 #undef GX_BL
+#ifdef GX_WIDE
+#define GX_XPAD GX_WIDE_PAD                 /* the DS screen's first pixel in a line (1x pixels) */
+#define GX_W (GX_WIDE_PX * GX_SCALE)
+#else
+#define GX_XPAD 0
 #define GX_W (256 * GX_SCALE)
+#endif
 #define GX_H (192 * GX_SCALE)
 /* GX_SUB: the bins a frame bin is rendered as, one after the other (4x: two of 32 lines, so that a bin's context of
  * GX_BL + 2 lines fits the walker's and the kernels' 64-line span arrays, the 64-bit shadow line mask and defer.c's
@@ -83,7 +102,7 @@ _Static_assert(sizeof(gx_poly) % 4 == 0, "gx_poly");
 #define GX_RECIP_OFF   0x3f27120u
 #define GX_RECIP_U_OFF 0x3f28520u
 #define GX_TABS_N ((GX_RECIP_U_OFF - GX_RECIP_OFF) / 4 + 1025)
-#if GX_SCALE == 1
+#if GX_OWNER
 uintptr_t ds_base;
 uint32_t gx_tabs[GX_TABS_N];
 int gx_defer;
@@ -104,7 +123,7 @@ extern uint32_t gx_tabs[GX_TABS_N];
 #define GX_GEOM_SIZE 0x9b00
 #define SYS_ALPHA_REF 0x34eb44
 #define GEOM_TOON     0x99cc
-#if GX_SCALE == 1
+#if GX_OWNER
 uint8_t *gx_sys, *gx_geom;
 
 void gx_init(void) {
@@ -231,7 +250,7 @@ static void gx_lazy_finish(gx_t *H, unsigned l0, unsigned l1) {
         if (m) gx_clear_chunks(H, l, m);
     }
 }
-#if GX_SCALE == 1
+#if GX_OWNER
 int gx_lazy;                            /* render.gengis_lazy (gengis_renderer.cpp sets it per scale) */
 #endif
 
@@ -333,7 +352,7 @@ static void gx_clear(gx_t *H, const gx_frame *f, int y0) {
         const unsigned row = ((unsigned)(yl / GX_SCALE + f->rear_y) & 0xff) << 8;
         uint32_t *c = col + l * GX_W, *a = att + l * GX_W;
         for (int i = 0; i < GX_W; i++) {
-            const unsigned ix = row + ((f->rear_x + i / GX_SCALE) & 0xff);
+            const unsigned ix = row + ((f->rear_x + i / GX_SCALE - GX_XPAD) & 0xff);
             const uint16_t cv = ci[ix], d = di[ix];
             c[i] = gx_expand555(cv) | ((cv >> 15) & 1) * 31u << 24 | (uint32_t)(d >> 15) << 31;
             a[i] = ((d & 0x7fffu) << 9) | idattr;
@@ -535,7 +554,7 @@ void gx4_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_rende
 #endif
 #endif
 
-#if GX_SCALE == 1
+#if GX_OWNER
 /* fused.c's stage-by-stage path for shadow polygons at 2x (b0.c, DraStic's scratch buffers): the 1x layout is a
  * hi-res one, whose shadow polygons take the scalar line path, so it is never called */
 void b0_setup_4x(uint8_t *ctx, uint8_t *spans, uint8_t *poly, uint8_t *buf, unsigned line0, unsigned nlines,

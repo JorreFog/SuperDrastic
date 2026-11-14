@@ -14,6 +14,7 @@
 #include <ctime>
 #include <fstream>
 #include <new>
+#include <sstream>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -1243,13 +1244,57 @@ bool Emu::load_rom(const std::string& path) {
         // render.edge_marking, render.fog: off leaves the effect out even where the game turns it on (outlines
         // round 3D models; distance fog)
         GengisRenderer3D::SetEffects(cfg_.flag("render.edge_marking", true), cfg_.flag("render.fog", true));
+        // render.widescreen: off (the default) | 16:9 | auto: the top screen's 3D seen wider (WideMelon's idea): the
+        // geometry keeps 4/3 as much x (melonDS patch 0440), Gengis renders a wide 3D layer and compose_wide puts
+        // the DS screen in its middle. 1x and 2x. Per game: render.widescreen_list (widescreen_mode: a game listed
+        // off stays 4:3 with 16:9; auto widens only the games listed 16:9), or BANANADS_RENDER_WIDESCREEN from the
+        // launcher for one run
+        const std::string ws = cfg_.str("render.widescreen", "off");
+        const NDSCart::CartCommon* wcart = nds_->NDSCartSlot.GetCart();
+        const std::string wcode = wcart ? std::string(wcart->GetHeader().GameCode, 4) : std::string();
+        bool wide = false;
+        if (ws == "16:9" || ws == "on" || ws == "1" || ws == "auto") {
+            const char* data = getenv("BANANADS_DATA");
+            const std::string list = cfg_.str("render.widescreen_list",
+                                              std::string(data && *data ? data : "/data/bananads") + "/widescreen.txt");
+            std::string note;
+            const int listed = widescreen_mode(list, wcode, &note);
+            wide = listed == 1 || (listed == 0 && ws != "auto");
+            if (listed)
+                Log(LogLevel::Info, "[emu] render.widescreen: %s listed %s in %s%s%s\n", wcode.c_str(),
+                    listed == 1 ? "16:9" : "off", list.c_str(), note.empty() ? "" : ": ", note.c_str());
+        } else if (ws != "off" && ws != "0" && ws != "4:3")
+            Log(LogLevel::Warn, "[emu] render.widescreen=%s: off, 16:9 or auto\n", ws.c_str());
+        GengisRenderer3D::WideReq = wide;
 #ifdef BANANADS_2D
         if (banana2d) {
-            nds_->SetRenderer(std::make_unique<GengisBananaRenderer>(*nds_, threads, defer, scale));
+            auto r = std::make_unique<GengisBananaRenderer>(*nds_, threads, defer, scale);
+            gengis_ = r->Gengis();
+            nds_->SetRenderer(std::move(r));
             scale_ = scale;
         } else
 #endif
-            nds_->SetRenderer(std::make_unique<GengisSoftRenderer>(*nds_, threads, defer));
+        {
+            auto r = std::make_unique<GengisSoftRenderer>(*nds_, threads, defer);
+            gengis_ = r->Gengis();
+            nds_->SetRenderer(std::move(r));
+        }
+        GengisRenderer3D::WideReq = 0;
+        wide_w_ = 0;
+        if (gengis_ && gengis_->Wide()) {
+            // the 16:9 view: 4/3 of the DS's 256 pixels, centred on them (GX_WIDE_PAD into the layer), whole pixels
+            // inside it: [ceil(s (pad - 128/3)), floor(s (pad + 256 + 128/3))), an even width
+            const int s = gengis_->Scale(), x0 = (s * (3 * GX_WIDE_PAD - 128) + 2) / 3;
+            int x1 = s * (3 * GX_WIDE_PAD + 3 * 256 + 128) / 3;
+            if ((x1 - x0) & 1) x1--;
+            wide_x0_ = x0;
+            wide_w_ = x1 - x0;
+            nds_->GPU.GPU3D.SetWide(4, 3, GX_WIDE_PAD);
+            Log(LogLevel::Info, "[emu] render.widescreen 16:9: the top screen %dx%d\n", wide_w_, 192 * s);
+        } else {
+            gengis_ = nullptr;
+            nds_->GPU.GPU3D.SetWide(0, 1, 0);
+        }
     } else
 #endif
     {
@@ -1260,6 +1305,11 @@ bool Emu::load_rom(const std::string& path) {
 #endif
             nds_->SetRenderer(std::make_unique<SoftRenderer>(*nds_));
         nds_->GetRenderer().SetRenderSettings(rs);
+        gengis_ = nullptr;
+        wide_w_ = 0;
+        nds_->GPU.GPU3D.SetWide(0, 1, 0);
+        if (cfg_.str("render.widescreen", "off") != "off")
+            Log(LogLevel::Warn, "[emu] render.widescreen needs render.renderer=gengis: off\n");
         // melonDS's renderer on its own thread draws the frame again after any load (PostSavestate), with semaphores
         // that a snapshot every frame got out of step (its pictures, and display captures, went wrong): run-ahead
         // stays off with it
@@ -1580,6 +1630,95 @@ bool Emu::draw_into(uint32_t* top, uint32_t* bottom) {
     return false;
 #endif
 }
+
+// render.widescreen_list: a game's line in the list ("<game code> 16:9|off [# why]", '#' comments, the 4-character
+// code from the ROM's header, e.g. AMCE): 1 16:9, -1 off, 0 not listed (or no list)
+int widescreen_mode(const std::string& path, const std::string& code, std::string* note) {
+    std::ifstream f(path);
+    std::string line;
+    while (code.size() == 4 && std::getline(f, line)) {
+        const size_t h = line.find('#');
+        const std::string why = h == std::string::npos ? "" : line.substr(h + 1);
+        std::string c, mode;
+        std::istringstream in(line.substr(0, h));
+        if (!(in >> c >> mode) || c != code) continue;
+        if (note) {
+            const size_t a = why.find_first_not_of(" \t");
+            *note = a == std::string::npos ? "" : why.substr(a);
+        }
+        if (mode == "16:9" || mode == "on") return 1;
+        if (mode == "off" || mode == "4:3") return -1;
+    }
+    return 0;
+}
+
+// render.widescreen: the top screen's wide picture (emu.h). The middle 256 * s pixels of each row are the DS screen as
+// the 2D engine composited it; the rest is the 3D layer's wider view (Gengis's wide rows of the frame just shown) with
+// what the 2D engine would do to the 3D layer on its own: BLDCNT's brightness effect when BG0 is its first target,
+// then master brightness (WideMelon's rule). Only while unit A shows the 3D layer as BG0 on the top screen; black
+// otherwise (and beside anything else on the top screen: 2D only, a video, a menu)
+void Emu::compose_wide(uint32_t* dst, int pitch, const uint32_t* top) const {
+#ifndef BANANADS_GENGIS
+    (void)dst, (void)pitch, (void)top;
+}
+#else
+    const int s = scale_ < 1 ? 1 : scale_, w = 256 * s, W = wide_w_, mid = GX_WIDE_PAD * s - wide_x0_;
+    const GPU& gpu = nds_->GPU;
+    const GPU2D& a = gpu.GPU2D_A;
+    // (POWCNT1 bit 15 set: unit A on the top screen)
+    const bool scene = gengis_ && (a.DispCnt & 0x10108) == 0x10108 && a.Enabled && !a.ForcedBlank && gpu.ScreenSwap;
+    const u32 eff = (a.BlendCnt & 1) ? (a.BlendCnt >> 6) & 3 : 0, evy = a.EVY > 16 ? 16 : a.EVY;
+    const u32 mmode = gpu.MasterBrightnessA >> 14, mf = (gpu.MasterBrightnessA & 0x1F) > 16 ? 16 : gpu.MasterBrightnessA & 0x1F;
+    auto px = [&](u32 c) -> u32 {   // r6 | g6 << 8 | b6 << 16 (a5 << 24) -> the frontend's XRGB8888
+        u32 ch[3] = {c & 63, (c >> 8) & 63, (c >> 16) & 63};
+        for (u32& v : ch) {
+            if (eff == 2 && evy) v += ((63 - v) * evy + 8) >> 4;
+            else if (eff == 3 && evy) v -= (v * evy + 7) >> 4;
+            if (mmode == 1 && mf) v += ((63 - v) * mf) >> 4;
+            else if (mmode == 2 && mf) v -= (v * mf + 0xF) >> 4;
+            v = (v << 2) | (v >> 4);
+        }
+        return 0xFF000000u | ch[0] << 16 | ch[1] << 8 | ch[2];
+    };
+    // the wings are kept for one frame without the 3D scene on the top screen: a game that draws 3D on both screens
+    // shows it on each in turn (display capture), and the wings would blink black every other frame
+    const int ww = W - w;   // (both wings' pixels a row)
+    const bool hold = !scene && wing_age_ < 1 && wing_.size() == (size_t)ww * 192 * s;
+    wing_age_ = scene ? 0 : wing_age_ + 1;
+    if (scene) wing_.resize((size_t)ww * 192 * s);
+    for (int y = 0; y < 192 * s; y++) {
+        uint32_t* d = dst + (size_t)y * pitch;
+        memcpy(d + mid, top + (size_t)y * w, (size_t)w * 4);
+        uint32_t* kept = wing_.empty() ? nullptr : wing_.data() + (size_t)y * ww;
+        if (hold) {
+            memcpy(d, kept, (size_t)mid * 4);
+            memcpy(d + mid + w, kept + mid, (size_t)(W - mid - w) * 4);
+            continue;
+        }
+        if (!scene) {
+            for (int x = 0; x < mid; x++) d[x] = 0xFF000000u;
+            for (int x = mid + w; x < W; x++) d[x] = 0xFF000000u;
+            continue;
+        }
+        // (row y % s of the DS line's s rows; its pixel X = s k + p is plane p's k-th, GX_WIDE_PX a plane)
+        const u32* r = gengis_->WideLine(y / s);
+        if (!r) {
+            for (int x = 0; x < mid; x++) d[x] = 0xFF000000u;
+            for (int x = mid + w; x < W; x++) d[x] = 0xFF000000u;
+            continue;
+        }
+        r += (size_t)(y % s) * s * GX_WIDE_PX;
+        for (int x = 0; x < W; x++) {
+            if (x == mid) x += w;
+            if (x >= W) break;
+            const int X = wide_x0_ + x;
+            d[x] = px(r[(X % s) * GX_WIDE_PX + X / s]);
+        }
+        memcpy(kept, d, (size_t)mid * 4);
+        memcpy(kept + mid, d + mid + w, (size_t)(W - mid - w) * 4);
+    }
+}
+#endif
 
 const uint32_t* Emu::top() const {
     void *t = nullptr, *b = nullptr;

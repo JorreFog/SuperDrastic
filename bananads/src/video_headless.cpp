@@ -13,19 +13,22 @@ using melonDS::Platform::LogLevel;
 
 namespace bananads {
 
-static void dump_ppm(const std::string& path, const uint32_t* top, const uint32_t* bot, int s) {
+// (tw: the top screen's width, 256 * s, or render.widescreen's wider picture: the bottom screen centred under it)
+static void dump_ppm(const std::string& path, const uint32_t* top, const uint32_t* bot, int s, int tw = 0) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return;
-    const int w = 256 * s, h = 192 * s;
-    fprintf(f, "P6\n%d %d\n255\n", w, 2 * h);
-    std::vector<uint8_t> row(w * 3);
+    const int w = 256 * s, h = 192 * s, W = tw > w ? tw : w;
+    fprintf(f, "P6\n%d %d\n255\n", W, 2 * h);
+    std::vector<uint8_t> row(W * 3);
     for (int y = 0; y < 2 * h; y++) {
-        const uint32_t* src = (y < h ? top + y * w : bot + (y - h) * w);
-        for (int x = 0; x < w; x++) {
+        const int sw = y < h && tw ? tw : w, x0 = (W - sw) / 2;
+        if (sw < W) std::fill(row.begin(), row.end(), 0);
+        const uint32_t* src = (y < h ? top + y * sw : bot + (y - h) * w);
+        for (int x = 0; x < sw; x++) {
             uint32_t p = src[x];
-            row[x * 3] = (uint8_t)(p >> 16);
-            row[x * 3 + 1] = (uint8_t)(p >> 8);
-            row[x * 3 + 2] = (uint8_t)p;
+            row[(x0 + x) * 3] = (uint8_t)(p >> 16);
+            row[(x0 + x) * 3 + 1] = (uint8_t)(p >> 8);
+            row[(x0 + x) * 3 + 2] = (uint8_t)p;
         }
         fwrite(row.data(), 1, row.size(), f);
     }
@@ -150,9 +153,16 @@ int run_headless(Emu& emu, const Config& cfg) {
                 Log(LogLevel::Info, "[headless] frames %ld-%ld: %.1f fps\n", done + 1 - window, done + 1, w);
             }
         }
-        if (!dir.empty() && every > 0 && (done + 1) % every == 0)
+        if (!dir.empty() && every > 0 && (done + 1) % every == 0) {
+            if (emu.wide_w() && pic[0].empty()) {   // render.widescreen: the top screen's wide picture
+                static std::vector<uint32_t> wide;
+                wide.resize((size_t)emu.wide_w() * 192 * emu.scale());
+                emu.compose_wide(wide.data(), emu.wide_w(), emu.top());
+                dump_ppm(dir + "/frame" + std::to_string(done + 1) + ".ppm", wide.data(), emu.bottom(), emu.scale(), emu.wide_w());
+            } else
             dump_ppm(dir + "/frame" + std::to_string(done + 1) + ".ppm", pic[0].empty() ? emu.top() : pic[0].data(),
                      pic[0].empty() ? emu.bottom() : pic[1].data(), emu.scale());
+        }
     }
     if (af) fclose(af);
     if (hf) fclose(hf);

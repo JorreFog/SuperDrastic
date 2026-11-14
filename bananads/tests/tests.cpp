@@ -5,8 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <unistd.h>
 
 #include "config.h"
+#include "emu.h"
 #include "ffspeed.h"
 #include "mic.h"
 #include "wifi.h"
@@ -194,8 +196,38 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+// render.widescreen_list (emu.cpp widescreen_mode): a game code's line, its mode and its comment
+static void test_widescreen_list() {
+    char path[] = "/tmp/bananads-wide-XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    const char* text =
+        "# render.widescreen per game\n"
+        "AMCE 16:9   # the course is all 3D\n"
+        "ADAE off# its 2D sprites stand in the 3D world\n"
+        "\n"
+        "  YKGE   on\n"
+        "BADE sideways\n"
+        "AMC  16:9\n";
+    CHECK(write(fd, text, strlen(text)) == (ssize_t)strlen(text));
+    close(fd);
+    std::string note;
+    CHECK(widescreen_mode(path, "AMCE", &note) == 1);
+    CHECK(note == "the course is all 3D");
+    CHECK(widescreen_mode(path, "ADAE", &note) == -1);
+    CHECK(note == "its 2D sprites stand in the 3D world");
+    CHECK(widescreen_mode(path, "YKGE") == 1);
+    CHECK(widescreen_mode(path, "BADE") == 0);   // (an unknown mode: as not listed)
+    CHECK(widescreen_mode(path, "AMCP") == 0);   // (another region: another code)
+    CHECK(widescreen_mode(path, "AMC") == 0);    // (not a 4-character code)
+    CHECK(widescreen_mode("/nonexistent/widescreen.txt", "AMCE") == 0);
+    unlink(path);
+}
+
 int main() {
     test_config();
+    test_widescreen_list();
     test_wifi_names();
     test_dns_frames();
     test_mic();
