@@ -262,7 +262,8 @@ struct Display {
     const Buf* committed_out[2] = {nullptr, nullptr};
     const Buf* scanout_out[2] = {nullptr, nullptr};
     PiMutex mu;
-    double period_us = 16666.7;
+    double period_us = 16666.7;   // a DS frame's time on the panels: one refresh, or a whole number of them (120 Hz: two)
+    double refresh_us = 16666.7;  // the top panel's own refresh period
     // kms.lowlat (experimental): each frame is aimed at a vblank: the emulator's thread starts it so that it is ready
     // just before that vblank's deadline (the buttons read as late as the panels allow). The time a frame takes is its
     // own work alone: the emulator's thread's (start -> published) and the presenter's (taken -> ready: the 2D thread's
@@ -880,6 +881,20 @@ struct Display {
         }
         const drmModeModeInfo& md = p[0].mode;
         if (md.htotal && md.vtotal) period_us = 1e9 / ((double)md.clock * 1000.0 / (md.htotal * md.vtotal)) / 1000.0;
+        // a frame's time on the panel: a whole number of refreshes when that is within ~1% of a DS frame (16.715 ms):
+        // the AYN Thor's top panel refreshes at 120 Hz, so each DS frame is shown for exactly two refreshes and the
+        // pacing (kms.pace display, kms.lowlat's deadlines, the bottom panel's phase) runs on that frame period, not
+        // on one refresh (at 120 Hz the DS ran at its own 59.83 and a frame stayed three refreshes every ~6 s; lowlat
+        // aimed every 16.7 ms frame at the next 8.3 ms vblank and missed it every time)
+        refresh_us = period_us;
+        {
+            const double ds = 16715.18;
+            const long n = std::max(1L, std::lround(ds / refresh_us));
+            if (n > 1 && std::fabs(n * refresh_us - ds) / ds < 0.012) period_us = n * refresh_us;
+            Log(LogLevel::Info, "[kms] the top panel refreshes every %.3f ms: a DS frame is %ld refresh%s (%.3f ms)\n",
+                refresh_us / 1000.0, (long)std::lround(period_us / refresh_us), period_us > refresh_us * 1.5 ? "es" : "",
+                period_us / 1000.0);
+        }
         fw = 256 * scale;
         fh = 192 * scale;
         // render.widescreen: only where the GPU pass fits each picture to its panel (kms.rotate, the AYN Thor), on a top
