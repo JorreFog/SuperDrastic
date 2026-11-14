@@ -100,8 +100,9 @@ _Static_assert(sizeof(gx_poly) % 4 == 0, "gx_poly");
  * recip[i] = (0x3fffffff + i) / i (DS_RECIP: the edges and the depth steps), recip_u[i] = (0x7fffffff + i) / i
  * (DS_RECIP_U = DS_RECIP + 0x1400: the affine steps); 0 for i = 0 */
 #define GX_RECIP_OFF   0x3f27120u
-#define GX_RECIP_U_OFF 0x3f28520u
-#define GX_TABS_N ((GX_RECIP_U_OFF - GX_RECIP_OFF) / 4 + 1025)
+#define GX_RECIP_N     2048u    /* the tables' entries: a span's pixel count, up to a 4x wide line (1536) */
+#define GX_RECIP_U_OFF (GX_RECIP_OFF + 0x2000u)   /* (DraStic's is 0x1400 on: room for 2048, a 4x wide line's 1536) */
+#define GX_TABS_N ((GX_RECIP_U_OFF - GX_RECIP_OFF) / 4 + GX_RECIP_N + 1)
 #if GX_OWNER
 uintptr_t ds_base;
 uint32_t gx_tabs[GX_TABS_N];
@@ -132,9 +133,9 @@ void gx_init(void) {
         if (gx_zva && ((z >> 4) & 1 || (z & 15) != 4)) gx_zva = 0;
     }
     if (gx_sys) return;
-    /* (to 1024: a span's pixel count C indexes them, and at render.scale=4 a line can be 1024 pixels; the walker's
-     * edge heights stop at 1023, wrecip) */
-    for (uint32_t i = 1; i <= 1024; i++) {
+    /* (to GX_RECIP_N: a span's pixel count C indexes them, and at render.scale=4 a line can be 1024 pixels, 1536 with
+     * render.widescreen; the walker's edge heights stop at 1023, wrecip) */
+    for (uint32_t i = 1; i <= GX_RECIP_N; i++) {
         gx_tabs[i] = (0x3fffffffu + i) / i;
         gx_tabs[(GX_RECIP_U_OFF - GX_RECIP_OFF) / 4 + i] = (0x7fffffffu + i) / i;
     }
@@ -201,9 +202,9 @@ static gx_t *gx_get(void) {
  * rear-plane bitmap or deferred shading (eager clear there). */
 #define GX_ZVA(p) __asm__ volatile("dc zva, %0" : : "r"(p) : "memory")
 #define GX_CHUNKS (GX_W / 64)
-_Static_assert(GX_CHUNKS <= 16, "a line's chunk mask");
-static __thread uint16_t gx_lz[64];     /* per context line: its chunks already cleared */
-static __thread uint16_t gx_lzid[64];   /* the same for the translucent ids (0xff), during the translucent polygons */
+_Static_assert(GX_CHUNKS <= 32, "a line's chunk mask");   /* (24 at 4x with render.widescreen: 1536 pixels) */
+static __thread uint32_t gx_lz[64];     /* per context line: its chunks already cleared */
+static __thread uint32_t gx_lzid[64];   /* the same for the translucent ids (0xff), during the translucent polygons */
 static __thread int gx_lzid_on;
 static __thread int gx_lazy_on;         /* this bin is cleared lazily */
 static __thread uint32_t gx_lz_col, gx_lz_att;
@@ -211,7 +212,7 @@ static __thread uint32_t gx_lz_col, gx_lz_att;
 static void gx_clear_chunks(gx_t *H, unsigned l, unsigned need) {
     uint32_t *col = (uint32_t *)H->ctx + l * GX_W, *att = (uint32_t *)(H->ctx + GX_ATTR) + l * GX_W;
     const uint32x4_t c = vdupq_n_u32(gx_lz_col), a = vdupq_n_u32(gx_lz_att);
-    gx_lz[l] |= (uint16_t)need;
+    gx_lz[l] |= (uint32_t)need;
     while (need) {
         const unsigned k = (unsigned)__builtin_ctz(need);
         need &= need - 1;
@@ -232,7 +233,7 @@ static void gx_lazy_spans(gx_t *H, const uint8_t *sp, unsigned line0, int nl) {
         if (m) gx_clear_chunks(H, line0 + k, m);
         if (gx_lzid_on) {
             unsigned mi = r & ~(unsigned)gx_lzid[line0 + k];
-            gx_lzid[line0 + k] |= (uint16_t)mi;
+            gx_lzid[line0 + k] |= (uint32_t)mi;
             uint8_t *id = H->ctx + GX_ID + (line0 + k) * GX_W;
             const uint8x16_t ff = vdupq_n_u8(0xff);
             while (mi) {
@@ -549,7 +550,7 @@ void gx3q_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_rend
 void gx2e_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_render_sub(f, unit, out); }
 #elif GX_SCALE == 2 && defined(GX_QUARTER)
 void gx2q_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_render_sub(f, unit, out); }
-#elif GX_SCALE == 4
+#elif GX_SCALE == 4 && !defined(GX_WIDE)   /* (gxw4.c: whole bins only, gxw4_render_bin) */
 void gx4_render_unit(const gx_frame *f, unsigned unit, uint32_t *out) { gx_render_sub(f, unit, out); }
 #endif
 #endif

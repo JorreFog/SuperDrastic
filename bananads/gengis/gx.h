@@ -91,6 +91,7 @@ void gx2e_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
  * scale * GX_WIDE_PX, laid out as theirs: at 2x each row's even pixels, then its odd ones, GX_WIDE_PX each) */
 void gxw1_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
 void gxw2_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
+void gxw4_render_bin(const gx_frame *f, unsigned bin, uint32_t *out);
 static inline uint32_t gx_expand555(uint32_t c) {   /* BGR555 -> r6 | g6 << 8 | b6 << 16 (5 -> 6 as c*2 + (c != 0)) */
     uint32_t p = (c & 0x1f) | ((c >> 5) & 0x1f) << 8 | ((c >> 10) & 0x1f) << 16;
     return (p << 1) + (((p + 0x1f1f1f) >> 5) & 0x010101);

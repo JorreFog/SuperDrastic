@@ -1635,7 +1635,7 @@ def all_kernels():
         for F in range(2):
             for B in range(2 if T else 1): kernel_shade(T, F, B)
 all_kernels()                                       # DraStic's layout (the exact 2x path)
-span_layout(0x100); HR = True; PFX = "rast_kern_h"; FRAME = 1296  # the hi-res pipeline (hr.c): lines of 768; 1024 at render.scale=4 (256 + 1024 pass-mask bytes + 16)
+span_layout(0x100); HR = True; PFX = "rast_kern_h"; FRAME = 2320  # the hi-res pipeline (hr.c): lines of 768; 1024 at render.scale=4, 1536 with render.widescreen there (256 + 2048 pass-mask bytes + 16; 1296 overran into the saved registers at 1536)
 all_kernels()
 e(".section .rodata")
 e(".balign 16")

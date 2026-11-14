@@ -22,7 +22,7 @@
 #define U64(p, o) (*(uint64_t *)((uint8_t *)(p) + (o)))
 #define PTR(p, o) ((uint8_t *)U64(p, o))
 #define DS_RECIP   0x3f27120
-#define DS_RECIP_U 0x3f28520
+#define DS_RECIP_U (DS_RECIP + 0x2000)   /* (gx.c's GX_RECIP_U_OFF: 2048 entries of recip first) */
 #include "fused.h"
 
 static inline uint16_t texcoord(uint16_t x, int mode, uint16_t size) {

@@ -30,9 +30,9 @@ static inline uint64_t MonoNs() {
 
 GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defer, int scale)
     : Renderer3D(gpu3D), Scale_(scale >= 2 && scale <= 4 ? scale : 1) {
-    if (WideReq && Scale_ <= 2) Lw_ = GX_WIDE_PX;
+    if (WideReq && Scale_ != 3) Lw_ = GX_WIDE_PX;   // (1x, 2x and 4x: gxw1/gxw2/gxw4; 4x since 2026-11-14, the owner's ask)
     else if (WideReq)
-        Platform::Log(Platform::LogLevel::Warn, "[gengis] render.widescreen: not at %dx (1x and 2x only): off\n", Scale_);
+        Platform::Log(Platform::LogLevel::Warn, "[gengis] render.widescreen: not at %dx (1x, 2x and 4x only): off\n", Scale_);
     gx_zva = Zva;
     gx_stats = Stats != 0;
     gx_trim = Trim;
@@ -40,7 +40,8 @@ GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defe
     gx_lazy = Lazy < 0 ? Scale_ >= 3 : Lazy != 0;
     // render.gengis_units: 4x 1 = 32-line halves, 2 = units of 4 DS lines, 3 = of 2 DS lines; at 3x (UnitsLow,
     // render.gengis_units_low: 0 = whole bins, as before) 2 and 3 the same (gx3q/gx3e)
-    Sub = Scale_ == 4 && Units ? (Units == 3 ? 8 : Units == 2 ? 4 : 2)
+    // (render.widescreen at 4x: whole bins through gxw4, no units: they are the 4:3 pipeline's)
+    Sub = Lw_ != GX_W ? 1 : Scale_ == 4 && Units ? (Units == 3 ? 8 : Units == 2 ? 4 : 2)
         : Scale_ == 3 && UnitsLow >= 2 ? (UnitsLow == 3 ? 8 : 4) : 1;   // (not 2x: the 2x paths (render.3d_share's rows)
           // take whole bins: units there crashed on the Plus, 2026-11-01)
     gx_brk3 = Scale_ == 3 && Sub > 1 ? 48 / (int)Sub : 0;   // (the units' lines: 12, 6)
@@ -510,6 +511,10 @@ void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work un
         memcpy(dst, h.data() + (b % Sub) * n, n * sizeof(uint32_t));
         return;
     }
+    if (Lw_ != GX_W) {   // (render.widescreen: before the 4:3 units' paths, which it never takes: Sub is 1)
+        (Scale_ == 4 ? gxw4_render_bin : Scale_ == 2 ? gxw2_render_bin : gxw1_render_bin)(&Frame, b, dst);
+        return;
+    }
     if (Sub == 8 && !gx_ref) gx4e_render_unit(&Frame, b, dst);
     else if (Sub == 8) {   // (render.gengis_verify's reference for an 8-line unit: its 32-line bin's quarter)
         static thread_local std::vector<uint32_t> h;
@@ -527,7 +532,6 @@ void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work un
         memcpy(dst, h.data() + (b & 1) * n, n * sizeof(uint32_t));
     }
     else if (Sub > 1) gx4_render_unit(&Frame, b, dst);
-    else if (Lw_ != GX_W) (Scale_ == 2 ? gxw2_render_bin : gxw1_render_bin)(&Frame, b, dst);   // (render.widescreen)
     else if (Scale_ == 2) gx2_render_bin(&Frame, b, dst);
     else if (Scale_ == 3) gx3_render_bin(&Frame, b, dst);
     else if (Scale_ == 4) gx4_render_bin(&Frame, b, dst);
