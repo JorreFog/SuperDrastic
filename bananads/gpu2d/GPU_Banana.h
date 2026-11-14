@@ -312,6 +312,11 @@ private:
     mutable std::mutex FenceM;
     mutable std::condition_variable FenceCv;
     mutable std::atomic<bool> FenceWaiting{false};
+    // render.scale 5..15 (N * N quarters, more than a job's Q3D holds): a job keeps the N row pointers (quarter q is
+    // Q3D[q / N] + (q % N) * 256: the 3D frame's rows and the job's own copies are both laid out so), NQJ = N and
+    // QStride = N; up to 4x NQJ = NQ, QStride = 1 (every quarter's pointer, as before)
+    int NQJ = 4, QStride = 1;
+    void EmitANBig(u32* dst, u32 dispcnt, u16 brightness, const u16* display);
 };
 
 }

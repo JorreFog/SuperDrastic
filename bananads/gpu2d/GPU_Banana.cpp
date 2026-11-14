@@ -54,9 +54,11 @@ void BananaRenderer::SetHires(QuarterFn fn, void* ctx, QuarterRowsFn rows, int s
     Quarter = fn;
     QuarterCtx = ctx;
     QuarterRows = rows;
-    Sc = scale == 3 || scale == 4 ? scale : 2;
+    Sc = scale >= 3 && scale <= 15 ? scale : 2;   // (5..15: the AYN Thor's render.scale, generic paths)
     NQ = Sc * Sc;
-    static_cast<BananaRenderer2D&>(*Rend2D_A).HiN = NQ;
+    NQJ = NQ > 16 ? Sc : NQ;
+    QStride = NQ > 16 ? Sc : 1;
+    static_cast<BananaRenderer2D&>(*Rend2D_A).SetHiN(NQ);
     for (auto& b : HiFB)
         for (auto& f : b)
         {
@@ -102,7 +104,7 @@ void BananaRenderer::SetOutput(u32* top, u32* bottom)
 
 void BananaRenderer::Recalc16()
 {
-    Out16 = Want16 && Quarter && Out[0];   // (kms.grid_cpu's grid: the 32-bit writers, packed)
+    Out16 = Want16 && Quarter && Out[0] && Sc <= 4;   // (kms.grid_cpu's grid: the 32-bit writers, packed; not 5x-15x)
 }
 
 static bool Rgb565SelfTest();
@@ -125,7 +127,7 @@ bool BananaRenderer::SetOutputFormat(bool rgb565)
         OutputTouchedAll();   // (render.2d_out_skip: the rows the other format left are drawn again)
     Want16 = rgb565;
     Recalc16();
-    return Want16 && Quarter;
+    return Want16 && Quarter && Sc <= 4;
 }
 
 u32* BananaRenderer::LineDst(int screen, u32 line)
@@ -1071,9 +1073,39 @@ static void ZipNLine(u32* dst, const u32* const* src, int n, bool line = false)
             dst[n * i + c] = src[c][i];
 }
 
+// render.scale 5..15: EmitAN's generic path (each quarter through WriteLine, then zipped into the Sc rows)
+void BananaRenderer::EmitANBig(u32* dst, u32 dispcnt, u16 brightness, const u16* display)
+{
+    auto& a = static_cast<BananaRenderer2D&>(*Rend2D_A);
+    const int w = 256 * Sc;
+    alignas(16) u32 q0[256];
+    OutputLineA(q0, dispcnt, brightness, display);
+    if (((dispcnt >> 16) & 0x3) != 1 || a.HiLines == 1)
+    {
+        RepLine(dst, q0, Sc);
+        return;
+    }
+    static thread_local std::unique_ptr<u32[]> qs;   // (the 2D thread's or the emulator's: 15 * 15 lines of 256)
+    if (!qs) qs.reset(new u32[15 * 15 * 256]);
+    const u32* src[15 * 15];
+    src[0] = q0;
+    for (int k = 1; k < NQ; k++)
+    {
+        WriteLine(&qs[(size_t)k * 256], a.HiQ(k - 1), brightness);
+        src[k] = &qs[(size_t)k * 256];
+    }
+    for (int r = 0; r < Sc; r++)
+        ZipNLine(dst + w * r, src + Sc * r, Sc, r == Sc - 1);
+}
+
 // unit A's line at 3x or 4x: its Sc * Sc composited quarters (HiLines NQ), else each pixel repeated
 void BananaRenderer::EmitAN(u32* dst, u32 dispcnt, u16 brightness, const u16* display)
 {
+    if (Sc > 4)
+    {
+        EmitANBig(dst, dispcnt, brightness, display);
+        return;
+    }
     auto& a = static_cast<BananaRenderer2D&>(*Rend2D_A);
     const int w = 256 * Sc;
 #if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
@@ -1238,6 +1270,13 @@ void BananaRenderer::EmitB32(u32* dst, u32 dispcnt, u16 brightness, const u32* s
     if (!Quarter)
     {
         OutputLineB(dst, dispcnt, brightness, src);
+        return;
+    }
+    if (Sc > 4)   // (render.scale 5..15: each pixel Sc times on Sc rows)
+    {
+        alignas(16) u32 t[256];
+        OutputLineB(t, dispcnt, brightness, src);
+        RepLine(dst, t, Sc);
         return;
     }
 #if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
@@ -1416,20 +1455,20 @@ void BananaRenderer::PrepareScanlineJob(Job& job, u32 line, u32*& line3d)
             QuarterRows(QuarterCtx);
         if (!rows)
             line3d = Rend3D->GetLine(line);
-        for (int q = 0; q < NQ; q++) job.Q3D[q] = job.Line3D[q];
+        for (int q = 0; q < NQJ; q++) job.Q3D[q] = job.Line3D[q * QStride];
         // (only read when BG0 is the 3D layer and enabled; render.2d_fast skips the 1 KB copy otherwise)
         if ((GPU.GPU2D_A.DispCnt & (1<<3)) && (!Banana2DFast || (GPU.GPU2D_A.LayerEnable & 1)))
         {
             if (rows)
             {
-                for (int q = 0; q < NQ; q++) job.Q3D[q] = QuarterRow(QuarterCtx, line, q);
+                for (int q = 0; q < NQJ; q++) job.Q3D[q] = QuarterRow(QuarterCtx, line, q * QStride);
                 job.WaitRows = true;
                 job.RowsGen = RowsGen(QuarterCtx);
             }
             else if (Quarter && Banana3DShare && QuarterRows && QuarterRows(QuarterCtx))
             {
                 // render.3d_share: the 3D frame's own rows, not a 4 KB copy
-                for (int q = 0; q < NQ; q++) job.Q3D[q] = Quarter(QuarterCtx, line, q);
+                for (int q = 0; q < NQJ; q++) job.Q3D[q] = Quarter(QuarterCtx, line, q * QStride);
             }
             else if (Quarter)
                 for (int q = 0; q < NQ; q++)
@@ -1481,7 +1520,7 @@ void BananaRenderer::DrawScanlineInPlace(u32 line)
     {
         if (Quarter)
         {
-            const u32* q[16];
+            const u32* q[15 * 15];   // (render.scale 5..15: N * N)
             for (int k = 0; k < NQ; k++) q[k] = Quarter(QuarterCtx, line, k);
             Output3D = const_cast<u32*>(q[0]);  // (display capture: quarter 0)
             static_cast<BananaRenderer2D&>(*Rend2D_A).DrawScanlineHires(line, q);
@@ -1734,7 +1773,14 @@ void BananaRenderer::ExecuteScanline(Job& job, BananaRenderer2D& a, BananaRender
     if (job.Line < 192)
     {
         if (doA && job.WaitRows) WaitRows(QuarterCtx, job.Line, job.RowsGen);
-        if (doA) a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
+        if (doA && NQ > 16 && Quarter)
+        {
+            // render.scale 5..15: the job's row pointers (NQJ) as the N * N quarters
+            const u32* q3d[15 * 15];
+            for (int q = 0; q < NQ; q++) q3d[q] = job.Q3D[q / Sc] + (q % Sc) * 256;
+            a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], q3d);
+        }
+        else if (doA) a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
         const u32* srcB = nullptr;
         if (Skipping)
             srcB = DrawBCached(job, b);

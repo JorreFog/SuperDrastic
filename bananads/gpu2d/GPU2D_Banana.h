@@ -137,6 +137,13 @@ public:
     int HiLines = 1;
     int HiN = 4;    // the quarters a hi-res line has: 4 at 2x, 9 at 3x, 16 at 4x (BananaRenderer::SetHires)
     alignas(16) u32 HiOut[15][256];
+    // render.scale 5..15: N * N quarters, 16.. of them in HiOutX (SetHiN makes it); HiQ(k): quarter k + 1's line
+    void SetHiN(int n)
+    {
+        HiN = n;
+        HiOutX.reset(n > 16 ? new u32[(size_t)(n - 16) * 256] : nullptr);
+    }
+    u32* HiQ(int k) { return k < 15 ? HiOut[k] : &HiOutX[(size_t)(k - 15) * 256]; }
     void DrawSpritesFrom(u32 line, const Banana2DRegs& regs);
 
     typedef void (*CopyFn)(void* ctx, void* dst, const void* src, u32 len);
@@ -296,6 +303,7 @@ private:
     template<u32 effect> void EffectsPass(u32* dst);
     template<bool up> void BrightnessPassNeon(u32* dst);
     template<u32 effect> void EffectsPassNeon(u32* dst);
+    std::unique_ptr<u32[]> HiOutX;   // (SetHiN: quarters 16.. at render.scale 5..15)
 };
 
 }

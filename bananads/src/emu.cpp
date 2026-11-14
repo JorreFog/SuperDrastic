@@ -1196,7 +1196,8 @@ bool Emu::load_rom(const std::string& path) {
     // otherwise 1x)
     // (3: 768x576, 4: 1024x768, experimental, the same way with nine or sixteen quarters)
     const long scale_cfg = cfg_.num("render.scale", 1);
-    const int scale = scale_cfg >= 2 && scale_cfg <= 4 ? (int)scale_cfg : 1;
+    // (5..15: the same with N * N quarters, for the AYN Thor; gengis/gx.c's GX_BIG)
+    const int scale = scale_cfg >= 2 && scale_cfg <= 15 ? (int)scale_cfg : 1;
     scale_ = 1;
 #ifdef BANANADS_GENGIS
     // render.renderer: gengis (the default: Gengis Engine, SuperDrastic's rasterizer, on render.gengis_threads

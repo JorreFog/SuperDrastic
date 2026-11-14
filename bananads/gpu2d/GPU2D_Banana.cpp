@@ -3094,6 +3094,18 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
         }
     }
     CompositeTo(dst);
+    if (HiN > 16)   // (render.scale 5..15: quarters 16.. in HiOutX)
+        for (int q = 1; q < HiN; q++)
+        {
+            Line3D = q3d[q];
+            if (!Raw3D)
+            {
+                DrawBG_3D();
+                if (WindowsOn) ApplyWindow(BGLine(0), 1);
+            }
+            CompositeTo(HiQ(q - 1));
+        }
+    else
     for (int q = 1; q < HiN; q++)
     {
         Line3D = q3d[q];
@@ -3125,7 +3137,7 @@ void BananaRenderer2D::VerifyRaw3D(const u32* dst, const u32* const* q3d, bool a
         DrawBG_3D();
         if (WindowsOn) ApplyWindow(BGLine(0), 1);
         CompositeTo(ref);
-        same &= memcmp(ref, (q && !allq0) ? HiOut[q - 1] : dst, sizeof(ref)) == 0;
+        same &= memcmp(ref, (q && !allq0) ? HiQ(q - 1) : dst, sizeof(ref)) == 0;
         if (!q3d[1]) break;
     }
     Raw3D = true;
