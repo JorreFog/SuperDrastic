@@ -205,7 +205,7 @@ struct Display {
     std::atomic<bool> swapped{false};
     int W = 0, H = 0;         // the panels' mode (kms.rotate: the picture's size, 4:3, on panels of other sizes)
     int cfg_rotate = -1;      // kms.rotate: -1 auto (panels taller than wide are turned 90), 0 never, 90, 180, 270
-    bool cfg_rot_nearest = false;  // kms.rotate_filter=nearest: the turned picture's scaling (else linear)
+    int cfg_rot_filter = ROT_SHARP;  // kms.rotate_filter: sharp (the default: sharp bilinear), linear or nearest
     // kms.keep_on_quit (BANANADS_KMS_KEEP=1): the panels stay lit with the last picture when BananaDS quits (its
     // framebuffers closed with CLOSEFB, not removed), for a compositor that was switched away from (a VT switch) and
     // takes the panels back as they are: no panel off/on cycle at the quit (the AYN Thor's command-mode DSI panel
@@ -745,7 +745,7 @@ struct Display {
             else { w = vw; h = vh; x = q.rot == 180 ? q.lw - (vx + vw) : vx; y = q.rot == 180 ? q.lh - (vy + vh) : vy; }
             const rot_src s{pic.fb, pic.handle, (int)pic.w, (int)pic.h, (int)pic.pitch, pic.r565 ? (uint32_t)DRM_FORMAT_RGB565 : (uint32_t)DRM_FORMAT_XRGB8888};
             const rot_dst d{o.fb, o.handle, (int)o.w, (int)o.h, (int)o.pitch};
-            if (rot_draw(&s, &d, q.rot, x, y, w, h, cfg_rot_nearest) && !rot_warned) {
+            if (rot_draw(&s, &d, q.rot, x, y, w, h, cfg_rot_filter) && !rot_warned) {
                 rot_warned = true;
                 Log(LogLevel::Warn, "[kms] rotate: the GPU pass failed (%dx%d onto %s)\n", pic.w, pic.h, q.name.c_str());
             }
@@ -1683,7 +1683,8 @@ static std::vector<InputDev> open_inputs(const std::string& touch_name) {
             // the left stick (a pad's ABS_X/ABS_Y) plays the d-pad; the volume keys are only looked at so F + volume
             // (bananad's brightness) isn't taken for F alone, which opens the menu
             // (and the lid's hall sensor, SW_LID: the DS's lid; HOME, BTN_Z on an adc-keys device of its own: the menu)
-            bool any = bit(abs, ABS_HAT0X) || bit(keys, KEY_VOLUMEUP) || bit(sw, SW_LID) || bit(keys, BTN_Z);
+            // (and the AYN Thor's middle button, KEY_F24 on gpio-keys-ayn, which InputPlumber doesn't forward: as HOME)
+            bool any = bit(abs, ABS_HAT0X) || bit(keys, KEY_VOLUMEUP) || bit(sw, SW_LID) || bit(keys, BTN_Z) || bit(keys, KEY_F24);
             if (bit(abs, ABS_X) && bit(abs, ABS_Y)) {
                 input_absinfo ax{};
                 ioctl(fd, EVIOCGABS(ABS_X), &ax);
@@ -2149,11 +2150,15 @@ int run_kms(Emu& emu, const Config& cfg) {
 
     Display dp;
     // kms.rotate (auto|0|90|180|270): panels mounted on their side, the picture turned onto them by the GPU (auto: a
-    // panel taller than wide is turned 90, the AYN Thor's); kms.rotate_filter (linear|nearest): its scaling there
+    // panel taller than wide is turned 90, the AYN Thor's); kms.rotate_filter (sharp|linear|nearest): its scaling there
     {
         const std::string r = cfg.str("kms.rotate", "auto");
         dp.cfg_rotate = r == "auto" ? -1 : (int)strtol(r.c_str(), nullptr, 10);
-        dp.cfg_rot_nearest = cfg.str("kms.rotate_filter", "linear") == "nearest";
+        // kms.rotate_filter: sharp (the default) draws each DS pixel as a flat block of the largest whole size and
+        // blends only the fraction between two (crisp at 1x's 5.625x as at 4x's 1.4x); linear (soft) and nearest
+        // (uneven columns) as they say
+        const std::string rf = cfg.str("kms.rotate_filter", "sharp");
+        dp.cfg_rot_filter = rf == "linear" ? ROT_LINEAR : rf == "nearest" ? ROT_NEAREST : ROT_SHARP;
         const char* kk = getenv("BANANADS_KMS_KEEP");
         dp.keep_on_quit = cfg.flag("kms.keep_on_quit", kk && *kk == '1');
     }
@@ -2712,6 +2717,7 @@ int run_kms(Emu& emu, const Config& cfg) {
     uint32_t keys = 0;
     bool ff_held = false;  // fast-forward from R2 held down (off again when it's let go)
     bool hot = false, menu_down = false;
+    long long thor_at = 0;   // when the Thor button went down (0: up)
     bool hot_used = false;      // a button went down while F was held (F + something, not F alone)
     bool home_down = false, home_used = false;  // HOME held, and a key (a volume key: a modifier) pressed meanwhile
     uint32_t stick_keys = 0;    // the d-pad directions the left stick holds
@@ -2891,6 +2897,17 @@ int run_kms(Emu& emu, const Config& cfg) {
                     }
                     if (x.type != EV_KEY || x.value == 2) continue;
                     if (home_down && x.value && x.code != BTN_Z) home_used = true;  // HOME + something: not HOME alone
+                    if (x.code == KEY_F24) {  // the AYN Thor's middle button: the menu on release; held 1 s, quit
+                        if (x.value) { thor_at = now_us(); continue; }
+                        if (thor_at) {
+                            if (now_us() - thor_at >= 1000000) {
+                                Log(LogLevel::Info, "[kms] the Thor button held: quit\n");
+                                g_quit = true;
+                            } else if (menu_on) open_menu(0);
+                        }
+                        thor_at = 0;
+                        continue;
+                    }
                     if (x.code == BTN_Z) {  // HOME: the menu, on release (whatever F and L3 do), when let go on its own
                         if (x.value) { home_down = true; home_used = false; continue; }
                         if (home_down && !home_used && menu_on) open_menu(0);
