@@ -79,6 +79,7 @@
 #include "companion.h"
 #include "compoverlay.h"
 #include "pacephase.h"
+#include "rot.h"
 
 using melonDS::Platform::Log;
 using melonDS::Platform::LogLevel;
@@ -175,6 +176,15 @@ struct Panel {
     drmModeModeInfo mode{};
     uint32_t p_fb = 0, p_crtc = 0, p_sx = 0, p_sy = 0, p_sw = 0, p_sh = 0, p_cx = 0, p_cy = 0, p_cw = 0, p_ch = 0;
     std::string name;
+    // kms.rotate (a panel mounted on its side, the AYN Thor's): the picture is turned clockwise by rot onto it, by
+    // the GPU (rot.c) into rb, which the plane shows 1:1. lw x lh: the panel as the picture sees it (its mode, turned);
+    // vx, vy, vw, vh: where the W x H picture goes on it, in those pixels. Without: lw x lh is the mode, the rectangle
+    // all of it, and nothing here is used.
+    int rot = 0;
+    int lw = 0, lh = 0, vx = 0, vy = 0, vw = 0, vh = 0;
+    uint32_t p_rot = 0;   // the plane's "rotation" (a compositor before us may have left it turned: set unturned)
+    Buf rb[3];
+    int rnext = 0;
 };
 
 enum SlotState { FREE, WRITING, QUEUED, COMMITTED, SCANOUT };
@@ -186,7 +196,10 @@ struct Display {
     // F + SELECT: the DS's top screen on the bottom panel and its bottom screen on the top one (the frames' buffers go to
     // the other planes at the commit; touch follows the DS's bottom screen, see the input loop)
     std::atomic<bool> swapped{false};
-    int W = 0, H = 0;         // the panels' mode
+    int W = 0, H = 0;         // the panels' mode (kms.rotate: the picture's size, 4:3, on panels of other sizes)
+    int cfg_rotate = -1;      // kms.rotate: -1 auto (panels taller than wide are turned 90), 0 never, 90, 180, 270
+    bool cfg_rot_nearest = false;  // kms.rotate_filter=nearest: the turned picture's scaling (else linear)
+    bool rot_warned = false;
     int fw = 0, fh = 0;       // a DS screen's size at render.scale
     bool hw = true;           // the plane scales the frame; else the CPU does, into panel-sized buffers
     bool direct = false;      // the emulator draws straight into the buffers (hw, rows packed, the Banana 2D engine)
@@ -382,6 +395,7 @@ struct Display {
         return true;
     }
     void freebuf(Buf& b) {
+        if (b.fb && p[0].rot) rot_forget(b.fb);
         if (b.map) munmap(b.map, b.size);
         if (b.fb) drmModeRmFB(fd, b.fb);
         if (b.handle) {
@@ -658,6 +672,21 @@ struct Display {
         const int t = swapped ? 1 : 0;   // (what each panel showed; the game's buffers, as swapped, before a first commit)
         if (scanout >= 0) commit_now(0, 1, scanout_out[0] ? scanout_out[0] : slot(t, scanout), scanout_out[1] ? scanout_out[1] : slot(t ^ 1, scanout));
     }
+    // a touch on panel i's touchscreen, at (nx, ny) of its range (0..1), as a pixel of the W x H picture there: the
+    // whole panel unturned; turned (kms.rotate), inside the picture's rectangle (a touchscreen whose range is the
+    // panel's own, unturned shape is turned with it; the Thor's report the landscape shape already)
+    void touch_pic(int i, double nx, double ny, bool portrait, double* px, double* py) const {
+        const Panel& q = p[i];
+        if (!q.rot) { *px = nx * W; *py = ny * H; return; }
+        if (portrait == (q.lw > q.lh)) {   // (the touchscreen in the panel's own shape: as the picture sees it)
+            const double u = nx, v = ny;
+            if (q.rot == 90) { nx = v; ny = 1 - u; }
+            else if (q.rot == 270) { nx = 1 - v; ny = u; }
+            else if (q.rot == 180) { nx = 1 - u; ny = 1 - v; }
+        }
+        *px = (nx * q.lw - q.vx) * W / q.vw;
+        *py = (ny * q.lh - q.vy) * H / q.vh;
+    }
     // the game's top screen as last shown (through the shader, when one is on: #49), at the panel's size (nearest)
     bool grab_top(uint32_t* dst, int pitch, int w, int h) {
         Lock l(mu);
@@ -675,7 +704,27 @@ struct Display {
         return true;
     }
 
-    void add_plane(drmModeAtomicReq* r, Panel& q, const Buf& b) {
+    void add_plane(drmModeAtomicReq* r, Panel& q, const Buf& pic) {
+        const Buf* bp = &pic;
+        if (q.rot && q.rb[0].fb) {
+            // turned onto the panel by the GPU, into the next of its own buffers (the one on screen and the one
+            // committed are the other two: a commit waits for the last flip)
+            Buf& o = q.rb[q.rnext];
+            q.rnext = (q.rnext + 1) % 3;
+            int x = 0, y = 0, w = q.vh, h = q.vw;   // the rectangle in the panel's own pixels
+            if (q.rot == 90) { x = q.lh - (q.vy + q.vh); y = q.vx; }
+            else if (q.rot == 270) { x = q.vy; y = q.lw - (q.vx + q.vw); }
+            else { w = q.vw; h = q.vh; x = q.rot == 180 ? q.lw - (q.vx + q.vw) : q.vx; y = q.rot == 180 ? q.lh - (q.vy + q.vh) : q.vy; }
+            const rot_src s{pic.fb, pic.handle, (int)pic.w, (int)pic.h, (int)pic.pitch, pic.r565 ? (uint32_t)DRM_FORMAT_RGB565 : (uint32_t)DRM_FORMAT_XRGB8888};
+            const rot_dst d{o.fb, o.handle, (int)o.w, (int)o.h, (int)o.pitch};
+            if (rot_draw(&s, &d, q.rot, x, y, w, h, cfg_rot_nearest) && !rot_warned) {
+                rot_warned = true;
+                Log(LogLevel::Warn, "[kms] rotate: the GPU pass failed (%dx%d onto %s)\n", pic.w, pic.h, q.name.c_str());
+            }
+            bp = &o;
+        }
+        const Buf& b = *bp;
+        if (q.rot && q.p_rot) drmModeAtomicAddProperty(r, q.plane, q.p_rot, DRM_MODE_ROTATE_0);
         drmModeAtomicAddProperty(r, q.plane, q.p_fb, b.fb);
         drmModeAtomicAddProperty(r, q.plane, q.p_crtc, q.crtc);
         drmModeAtomicAddProperty(r, q.plane, q.p_sx, 0);
@@ -753,10 +802,43 @@ struct Display {
             q.p_cy = prop(q.plane, o, "CRTC_Y");
             q.p_cw = prop(q.plane, o, "CRTC_W");
             q.p_ch = prop(q.plane, o, "CRTC_H");
+            q.p_rot = prop(q.plane, o, "rotation");
             drmModeCreatePropertyBlob(fd, &q.mode, sizeof q.mode, &q.mode_blob);
         }
         W = p[0].mode.hdisplay;
         H = p[0].mode.vdisplay;
+        for (auto& q : p) {   // (unturned: the whole panel)
+            if (q.rot) continue;
+            q.lw = q.vw = q.mode.hdisplay;
+            q.lh = q.vh = q.mode.vdisplay;
+        }
+        if (p[0].rot) {
+            // the picture: 4:3 at the top panel's height (1440x1080 on the Thor), fitted into each panel, centred
+            H = p[0].lh;
+            W = std::min(p[0].lw, H * 4 / 3);
+            for (auto& q : p) {
+                q.vw = std::min(q.lw, (int)((long)q.lh * W / H));
+                q.vh = (int)((long)q.vw * H / W);
+                q.vx = (q.lw - q.vw) / 2;
+                q.vy = (q.lh - q.vh) / 2;
+            }
+            if (!rot_init(fd)) {
+                Log(LogLevel::Error, "[kms] the panels need turning (kms.rotate %d) and the GPU pass isn't available\n", p[0].rot);
+                drmModeFreePlaneResources(pres);
+                return false;
+            }
+            for (auto& q : p)
+                for (auto& b : q.rb)
+                    if (!mkbuf(b, q.mode.hdisplay, q.mode.vdisplay)) {
+                        Log(LogLevel::Error, "[kms] can't make the turned pictures' buffers\n");
+                        drmModeFreePlaneResources(pres);
+                        return false;
+                    }
+            cfg_icon_plane = false;   // (the icon's plane would sit unturned: blended into the frames instead)
+            Log(LogLevel::Info, "[kms] rotate %d: %s %dx%d and %s %dx%d as %dx%d pictures at %d,%d %dx%d and %d,%d %dx%d\n",
+                p[0].rot, p[0].name.c_str(), p[0].lw, p[0].lh, p[1].name.c_str(), p[1].lw, p[1].lh, W, H,
+                p[0].vx, p[0].vy, p[0].vw, p[0].vh, p[1].vx, p[1].vy, p[1].vw, p[1].vh);
+        }
         const drmModeModeInfo& md = p[0].mode;
         if (md.htotal && md.vtotal) period_us = 1e9 / ((double)md.clock * 1000.0 / (md.htotal * md.vtotal)) / 1000.0;
         fw = 256 * scale;
@@ -853,6 +935,23 @@ struct Display {
         // the top screen: the named connector, else the second one (as banana-ui)
         if (!found[0].top && !found[1].top) std::swap(found[0], found[1]);
         if (found[1].top) std::swap(found[0], found[1]);
+        // kms.rotate: panels on their side (auto: either one taller than wide, the AYN Thor's 1080x1920 and 1080x1240,
+        // held landscape) are turned, and may then differ in size: each shows the same 4:3 picture, fitted (open)
+        int rot = cfg_rotate;
+        if (rot < 0)
+            rot = found[0].q.mode.hdisplay < found[0].q.mode.vdisplay || found[1].q.mode.hdisplay < found[1].q.mode.vdisplay ? 90 : 0;
+        if (rot != 90 && rot != 180 && rot != 270) rot = 0;
+        if (rot) {
+            for (auto& f : found) {
+                f.q.rot = rot;
+                const bool side = rot != 180;
+                f.q.lw = side ? f.q.mode.vdisplay : f.q.mode.hdisplay;
+                f.q.lh = side ? f.q.mode.hdisplay : f.q.mode.vdisplay;
+            }
+            p[0] = found[0].q;
+            p[1] = found[1].q;
+            return true;
+        }
         auto same = [&] {
             return found[0].q.mode.hdisplay == found[1].q.mode.hdisplay &&
                    found[0].q.mode.vdisplay == found[1].q.mode.vdisplay;
@@ -874,6 +973,8 @@ struct Display {
         gpu_floor(false);
         if (fd < 0) return;
         freebufs();
+        for (auto& q : p)
+            for (auto& b : q.rb) freebuf(b);
         for (auto& q : p)
             if (q.mode_blob) drmModeDestroyPropertyBlob(fd, q.mode_blob);
         drmDropMaster(fd);
@@ -1447,6 +1548,19 @@ static uint32_t pad_bit(int code) {
 }
 static bool is_hotkey(int code) { return code == BTN_MODE || code == KEY_F1; }
 
+// a touchscreen's position as a pixel of the picture on its panel (Display::touch_pic; unturned, the panel's W x H
+// scaled from the device's range as before)
+static void touch_norm(const InputDev& d, const Display& dp, double* px, double* py) {
+    if (!dp.p[d.panel].rot) {
+        *px = d.maxx > d.minx ? (double)(d.x - d.minx) * dp.W / (d.maxx - d.minx + 1) : d.x;
+        *py = d.maxy > d.miny ? (double)(d.y - d.miny) * dp.H / (d.maxy - d.miny + 1) : d.y;
+        return;
+    }
+    const double nx = d.maxx > d.minx ? (double)(d.x - d.minx) / (d.maxx - d.minx + 1) : 0;
+    const double ny = d.maxy > d.miny ? (double)(d.y - d.miny) / (d.maxy - d.miny + 1) : 0;
+    dp.touch_pic(d.panel, nx, ny, d.maxx - d.minx < d.maxy - d.miny, px, py);
+}
+
 static std::vector<InputDev> open_inputs(const std::string& touch_name) {
     std::vector<InputDev> devs;
     DIR* d = opendir("/dev/input");
@@ -1662,8 +1776,9 @@ static int mh_poll(void* c, bmenu_ev* out) {
                         else if (x.type == EV_SYN && x.code == SYN_REPORT) {
                             if (d.down && !d.was && d.panel == 1) {  // (the menu is on the bottom panel)
                                 const Display* dp = m->dp;
-                                int px = d.maxx > d.minx ? (int)((double)(d.x - d.minx) * dp->W / (d.maxx - d.minx + 1)) : d.x;
-                                int py = d.maxy > d.miny ? (int)((double)(d.y - d.miny) * dp->H / (d.maxy - d.miny + 1)) : d.y;
+                                double fx, fy;
+                                touch_norm(d, *dp, &fx, &fy);
+                                int px = (int)fx, py = (int)fy;
                                 m->q.push_back({BM_EV_TOUCH, 0, 1, px, py});
                             }
                             d.was = d.down;
@@ -1950,6 +2065,13 @@ int run_kms(Emu& emu, const Config& cfg) {
     signal(SIGPIPE, SIG_IGN);
 
     Display dp;
+    // kms.rotate (auto|0|90|180|270): panels mounted on their side, the picture turned onto them by the GPU (auto: a
+    // panel taller than wide is turned 90, the AYN Thor's); kms.rotate_filter (linear|nearest): its scaling there
+    {
+        const std::string r = cfg.str("kms.rotate", "auto");
+        dp.cfg_rotate = r == "auto" ? -1 : (int)strtol(r.c_str(), nullptr, 10);
+        dp.cfg_rot_nearest = cfg.str("kms.rotate_filter", "linear") == "nearest";
+    }
     if (!dp.open(top, emu.scale())) {
         dp.close();
         return 1;
@@ -2624,8 +2746,9 @@ int run_kms(Emu& emu, const Config& cfg) {
                                 continue;
                             }
                             if (dp.comp.on()) {   // the companion overlay: its icon, and every touch while it is open
-                                const int px = d.maxx > d.minx ? (int)((int64_t)(d.x - d.minx) * dp.W / (d.maxx - d.minx + 1)) : d.x;
-                                const int py = d.maxy > d.miny ? (int)((int64_t)(d.y - d.miny) * dp.H / (d.maxy - d.miny + 1)) : d.y;
+                                double fx, fy;
+                                touch_norm(d, dp, &fx, &fy);
+                                const int px = (int)fx, py = (int)fy;
                                 const bool took = dp.comp.touch(d.down, px, py, (uint32_t)(now_us() / 1000));
                                 if (dp.comp.release_game) {
                                     dp.comp.release_game = false;
@@ -2639,8 +2762,8 @@ int run_kms(Emu& emu, const Config& cfg) {
                             }
                             if (d.down) {
                                 // the panel's pixel, then the DS's: where the bottom picture is on the panel
-                                double px = d.maxx > d.minx ? (double)(d.x - d.minx) * dp.W / (d.maxx - d.minx + 1) : d.x;
-                                double py = d.maxy > d.miny ? (double)(d.y - d.miny) * dp.H / (d.maxy - d.miny + 1) : d.y;
+                                double px, py;
+                                touch_norm(d, dp, &px, &py);
                                 double rx = dp.hw ? 0 : dp.ox, ry = dp.hw ? 0 : dp.oy;
                                 double rw = dp.hw ? dp.W : dp.fw * dp.k, rh = dp.hw ? dp.H : dp.fh * dp.k;
                                 // a shader that draws the DS screen into part of the panel (Integer: 512x384 in the
