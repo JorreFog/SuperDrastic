@@ -201,6 +201,10 @@ struct Display {
     bool cfg_rot_nearest = false;  // kms.rotate_filter=nearest: the turned picture's scaling (else linear)
     bool rot_warned = false;
     int fw = 0, fh = 0;       // a DS screen's size at render.scale
+    // render.widescreen: the top screen's picture width (Emu::wide_w; its frames are composed into the top screen's
+    // buffers by `compose`, then fitted to whichever panel shows them by its own shape), else fw
+    int tw = 0;
+    std::function<void(uint32_t*, int, const uint32_t*)> compose;
     bool hw = true;           // the plane scales the frame; else the CPU does, into panel-sized buffers
     bool direct = false;      // the emulator draws straight into the buffers (hw, rows packed, the Banana 2D engine)
     int k = 1, ox = 0, oy = 0;  // CPU scaling: the whole-number factor and where the picture sits
@@ -711,10 +715,18 @@ struct Display {
             // committed are the other two: a commit waits for the last flip)
             Buf& o = q.rb[q.rnext];
             q.rnext = (q.rnext + 1) % 3;
-            int x = 0, y = 0, w = q.vh, h = q.vw;   // the rectangle in the panel's own pixels
-            if (q.rot == 90) { x = q.lh - (q.vy + q.vh); y = q.vx; }
-            else if (q.rot == 270) { x = q.vy; y = q.lw - (q.vx + q.vw); }
-            else { w = q.vw; h = q.vh; x = q.rot == 180 ? q.lw - (q.vx + q.vw) : q.vx; y = q.rot == 180 ? q.lh - (q.vy + q.vh) : q.vy; }
+            int vx = q.vx, vy = q.vy, vw = q.vw, vh = q.vh;
+            if (tw != fw && (int)pic.w == tw && (int)pic.h == fh) {
+                // render.widescreen's top screen: fitted by its own shape (16:9: the whole Thor top panel)
+                vw = std::min(q.lw, (int)((long)q.lh * tw / fh));
+                vh = std::min(q.lh, (int)((long)vw * fh / tw + 1));
+                vx = (q.lw - vw) / 2;
+                vy = (q.lh - vh) / 2;
+            }
+            int x = 0, y = 0, w = vh, h = vw;   // the rectangle in the panel's own pixels
+            if (q.rot == 90) { x = q.lh - (vy + vh); y = vx; }
+            else if (q.rot == 270) { x = vy; y = q.lw - (vx + vw); }
+            else { w = vw; h = vh; x = q.rot == 180 ? q.lw - (vx + vw) : vx; y = q.rot == 180 ? q.lh - (vy + vh) : vy; }
             const rot_src s{pic.fb, pic.handle, (int)pic.w, (int)pic.h, (int)pic.pitch, pic.r565 ? (uint32_t)DRM_FORMAT_RGB565 : (uint32_t)DRM_FORMAT_XRGB8888};
             const rot_dst d{o.fb, o.handle, (int)o.w, (int)o.h, (int)o.pitch};
             if (rot_draw(&s, &d, q.rot, x, y, w, h, cfg_rot_nearest) && !rot_warned) {
@@ -747,7 +759,7 @@ struct Display {
     }
 
     // the device, the panels, the planes, the first (black) frame
-    bool open(const std::string& top, int scale) {
+    bool open(const std::string& top, int scale, int wide_w = 0) {
         std::string type = top.substr(0, top.find('-'));
         for (int n = 0; n < 8 && fd < 0; n++) {
             char path[32];
@@ -854,6 +866,13 @@ struct Display {
         if (md.htotal && md.vtotal) period_us = 1e9 / ((double)md.clock * 1000.0 / (md.htotal * md.vtotal)) / 1000.0;
         fw = 256 * scale;
         fh = 192 * scale;
+        // render.widescreen: only where the GPU pass fits each picture to its panel (kms.rotate, the AYN Thor), on a top
+        // panel wider than 4:3 (the plane alone would stretch it over the panel)
+        tw = fw;
+        if (wide_w > fw) {
+            if (p[0].rot && (long)p[0].lw * 3 > (long)p[0].lh * 4) tw = wide_w;
+            else Log(LogLevel::Warn, "[kms] render.widescreen: the top panel isn't wider than 4:3 here: the DS's 4:3 picture\n");
+        }
 
         // can the plane scale a DS-sized buffer to the panel? (VOP2 can; QEMU's virtio GPU can't)
         hw = mkbuf(buf[0][0], fw, fh) && mkbuf(buf[1][0], fw, fh);
@@ -867,6 +886,7 @@ struct Display {
         }
         freebufs();
         int bw = fw, bh = fh;
+        if (!hw) tw = fw;   // (the CPU's scaling: 4:3 pictures)
         if (!hw) {
             k = std::max(1, std::min(W / fw, H / fh));
             ox = (W - fw * k) / 2;
@@ -875,7 +895,7 @@ struct Display {
             bh = H;
         }
         for (int s = 0; s < NB; s++)
-            if (!mkbuf(buf[0][s], bw, bh) || !mkbuf(buf[1][s], bw, bh)) {
+            if (!mkbuf(buf[0][s], hw ? tw : bw, bh) || !mkbuf(buf[1][s], bw, bh)) {
                 Log(LogLevel::Error, "[kms] can't make scanout buffers\n");
                 drmModeFreePlaneResources(pres);
                 return false;
@@ -1034,7 +1054,7 @@ struct Display {
     }
     // the emulator draws a frame straight into slot s (Emu::draw_into), rows packed as it wants them
     bool packed() const {
-        if (!hw) return false;
+        if (!hw || tw != fw) return false;   // (render.widescreen: composed, not drawn straight in)
         for (auto& pb : buf)
             for (auto& b : pb)
                 if (b.pitch != (uint32_t)fw * 4) return false;
@@ -1046,7 +1066,7 @@ struct Display {
     uint32_t* picture(int panel, int s, int* pitch, int* w, int* h) {
         Buf& b = buf[panel][s];
         *pitch = (int)(b.pitch / 4);
-        if (hw) { *w = fw; *h = fh; return (uint32_t*)b.map; }
+        if (hw) { *w = panel == 0 ? tw : fw; *h = fh; return (uint32_t*)b.map; }
         *w = fw * k; *h = fh * k;
         return (uint32_t*)(b.map + (size_t)oy * b.pitch) + ox;
     }
@@ -1056,6 +1076,10 @@ struct Display {
         for (int i = 0; i < 2; i++) {
             Buf& b = buf[i][s];
             if (touched) touched(b.map);
+            if (hw && i == 0 && tw != fw && compose) {   // render.widescreen
+                compose((uint32_t*)b.map, (int)(b.pitch / 4), src[0]);
+                continue;
+            }
             if (hw) {
                 for (int y = 0; y < fh; y++) memcpy(b.map + (size_t)y * b.pitch, src[i] + (size_t)y * fw, fw * 4);
                 continue;
@@ -1136,6 +1160,10 @@ struct Display {
                 shader_name = want;
                 shader_tried = false;  // made again below, with the new program
             }
+        }
+        if (!shader_name.empty() && tw != fw) {   // (render.widescreen: the shaders take 4:3 frames)
+            Log(LogLevel::Warn, "[kms] shader %s: not with render.widescreen\n", shader_name.c_str());
+            shader_name.clear();
         }
         if (!shader_name.empty() && !shader_tried) {  // GL is made on this thread
             shader_tried = true;
@@ -2105,7 +2133,8 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.cfg_rotate = r == "auto" ? -1 : (int)strtol(r.c_str(), nullptr, 10);
         dp.cfg_rot_nearest = cfg.str("kms.rotate_filter", "linear") == "nearest";
     }
-    if (!dp.open(top, emu.scale())) {
+    dp.compose = [&emu](uint32_t* d, int pitch, const uint32_t* t) { emu.compose_wide(d, pitch, t); };
+    if (!dp.open(top, emu.scale(), emu.wide_w())) {
         dp.close();
         return 1;
     }
