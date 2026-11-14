@@ -776,6 +776,14 @@ struct Display {
         }
         drmModePlaneRes* pres = drmModeGetPlaneResources(fd);
         if (!pres) return false;
+        // kms.rotate: the primary plane already on the panel's CRTC first (the compositor's), then any as below
+        for (int i = 0; i < 2 && p[0].rot; i++)
+            for (uint32_t j = 0; j < pres->count_planes && !p[i].plane; j++) {
+                const uint32_t id = pres->planes[j];
+                if (propval(id, DRM_MODE_OBJECT_PLANE, "type") == DRM_PLANE_TYPE_PRIMARY &&
+                    propval(id, DRM_MODE_OBJECT_PLANE, "CRTC_ID") == p[i].crtc && (i == 0 || id != p[0].plane))
+                    p[i].plane = id;
+            }
         for (int i = 0; i < 2; i++)
             for (uint32_t j = 0; j < pres->count_planes && !p[i].plane; j++) {
                 drmModePlane* pl = drmModeGetPlane(fd, pres->planes[j]);
@@ -835,6 +843,9 @@ struct Display {
                         return false;
                     }
             cfg_icon_plane = false;   // (the icon's plane would sit unturned: blended into the frames instead)
+            for (auto& q : p)
+                Log(LogLevel::Info, "[kms] rotate: %s on CRTC %u (index %d), plane %u, mode %dx%d@%d\n", q.name.c_str(), q.crtc,
+                    q.crtc_idx, q.plane, q.mode.hdisplay, q.mode.vdisplay, q.mode.vrefresh);
             Log(LogLevel::Info, "[kms] rotate %d: %s %dx%d and %s %dx%d as %dx%d pictures at %d,%d %dx%d and %d,%d %dx%d\n",
                 p[0].rot, p[0].name.c_str(), p[0].lw, p[0].lh, p[1].name.c_str(), p[1].lw, p[1].lh, W, H,
                 p[0].vx, p[0].vy, p[0].vw, p[0].vh, p[1].vx, p[1].vy, p[1].vw, p[1].vh);
@@ -851,6 +862,7 @@ struct Display {
             add_modeset(r);
             for (int i = 0; i < 2; i++) add_plane(r, p[i], buf[i][0]);
             hw = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr) == 0;
+            if (!hw && p[0].rot) Log(LogLevel::Warn, "[kms] rotate: the test commit failed: %s\n", strerror(errno));
             drmModeAtomicFree(r);
         }
         freebufs();
@@ -894,7 +906,8 @@ struct Display {
     bool find_panels(const std::string& top, const std::string& type) {
         drmModeRes* res = drmModeGetResources(fd);
         if (!res) return false;
-        struct Found { Panel q; std::vector<drmModeModeInfo> modes; bool top; };
+        // (cur_*: what the connector shows now, a compositor's choice: kms.rotate keeps them, see below)
+        struct Found { Panel q; std::vector<drmModeModeInfo> modes; bool top; uint32_t cur_crtc = 0; int cur_idx = -1; drmModeModeInfo cur_mode{}; bool has_cur = false; };
         std::vector<Found> found;
         uint32_t used = 0;
         for (int i = 0; i < res->count_connectors && found.size() < 2; i++) {
@@ -910,6 +923,18 @@ struct Display {
                 for (int m = 0; m < c->count_modes; m++)
                     if (c->modes[m].type & DRM_MODE_TYPE_USERDEF) { f.q.mode = c->modes[m]; break; }
                 f.modes.assign(c->modes, c->modes + c->count_modes);
+                if (drmModeEncoder* ce = c->encoder_id ? drmModeGetEncoder(fd, c->encoder_id) : nullptr) {
+                    if (ce->crtc_id)
+                        if (drmModeCrtc* cc = drmModeGetCrtc(fd, ce->crtc_id)) {
+                            for (int j = 0; j < res->count_crtcs; j++)
+                                if (res->crtcs[j] == ce->crtc_id) f.cur_idx = j;
+                            f.cur_crtc = ce->crtc_id;
+                            f.has_cur = cc->mode_valid && f.cur_idx >= 0;
+                            f.cur_mode = cc->mode;
+                            drmModeFreeCrtc(cc);
+                        }
+                    drmModeFreeEncoder(ce);
+                }
                 for (int e = 0; e < c->count_encoders && !f.q.crtc; e++) {
                     drmModeEncoder* enc = drmModeGetEncoder(fd, c->encoders[e]);
                     if (!enc) continue;
@@ -942,6 +967,14 @@ struct Display {
             rot = found[0].q.mode.hdisplay < found[0].q.mode.vdisplay || found[1].q.mode.hdisplay < found[1].q.mode.vdisplay ? 90 : 0;
         if (rot != 90 && rot != 180 && rot != 270) rot = 0;
         if (rot) {
+            // each panel keeps the CRTC and mode it has now (the compositor's: on the Thor, swapping the two CRTCs or
+            // switching the top panel's mode in the first commit is what the display driver may refuse), if both had one
+            if (found[0].has_cur && found[1].has_cur && found[0].cur_crtc != found[1].cur_crtc)
+                for (auto& f : found) {
+                    f.q.crtc = f.cur_crtc;
+                    f.q.crtc_idx = f.cur_idx;
+                    f.q.mode = f.cur_mode;
+                }
             for (auto& f : found) {
                 f.q.rot = rot;
                 const bool side = rot != 180;
