@@ -1733,7 +1733,7 @@ static int menu_key(int code) {
         case BTN_DPAD_DOWN: case KEY_DOWN: return BM_DOWN;
         case BTN_DPAD_LEFT: case KEY_LEFT: return BM_LEFT;
         case BTN_DPAD_RIGHT: case KEY_RIGHT: return BM_RIGHT;
-        case BTN_THUMBL: case KEY_F2: case KEY_ESC: return BM_MENU;
+        case BTN_THUMBL: case KEY_F2: case KEY_ESC: case KEY_F24: return BM_MENU;   // (KEY_F24: the AYN Thor's middle button)
         default: return -1;
     }
 }
