@@ -92,6 +92,7 @@ GLFN(void, glGetShaderInfoLog, GLuint, GLsizei, GLsizei *, char *) GLFN(GLuint, 
 GLFN(void, glAttachShader, GLuint, GLuint) GLFN(void, glBindAttribLocation, GLuint, GLuint, const char *)
 GLFN(void, glLinkProgram, GLuint) GLFN(void, glGetProgramiv, GLuint, GLenum, GLint *) GLFN(void, glUseProgram, GLuint)
 GLFN(GLint, glGetUniformLocation, GLuint, const char *) GLFN(void, glUniform1i, GLint, GLint)
+GLFN(void, glUniform2f, GLint, GLfloat, GLfloat)
 GLFN(void, glGenTextures, GLsizei, GLuint *) GLFN(void, glDeleteTextures, GLsizei, const GLuint *)
 GLFN(void, glBindTexture, GLenum, GLuint) GLFN(void, glTexParameteri, GLenum, GLenum, GLint)
 GLFN(void, glActiveTexture, GLenum) GLFN(void, glGenFramebuffers, GLsizei, GLuint *)
@@ -107,7 +108,8 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int drm_fd = -1, ready = 0;
 static EGLDisplay dpy;
 static EGLContext ctx;
-static GLuint prog;
+static GLuint prog, prog_sharp;
+static GLint u_tsize, u_k;   /* prog_sharp's: the source's size in texels, the whole-number prescale per axis */
 
 /* imported buffers, by framebuffer id (rot_forget drops one when its buffer is freed: ids are reused) */
 typedef struct { uint32_t fb, handle; int w, h, pitch; uint32_t fourcc; EGLImage img; GLuint tex, fbo; } rimg;
@@ -120,6 +122,19 @@ static const char *vs =
 static const char *fs =
     "precision mediump float;\nvarying vec2 v_texcoord;\nuniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(u_tex, v_texcoord).rgb, 1.0); }\n";
+/* kms.rotate_filter=sharp (the default): sharp bilinear. Each source pixel is drawn as a flat block of the largest
+ * whole-number size that fits (u_k), and only the leftover fraction between two pixels is blended (GL_LINEAR), so a
+ * 256-pixel screen on 1440 panel pixels (5.625x) has crisp pixels without nearest's uneven 5/6-pixel columns */
+static const char *fs_sharp =
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
+    "varying vec2 v_texcoord;\nuniform sampler2D u_tex;\nuniform vec2 u_tsize, u_k;\n"
+    "void main() {\n"
+    "  vec2 t = v_texcoord * u_tsize;\n"
+    "  vec2 c = fract(t) - 0.5;\n"
+    "  vec2 r = 0.5 - 0.5 / u_k;\n"
+    "  vec2 f = (c - clamp(c, -r, r)) * u_k + 0.5;\n"
+    "  gl_FragColor = vec4(texture2D(u_tex, (floor(t) + f) / u_tsize).rgb, 1.0);\n"
+    "}\n";
 
 static GLuint compile(GLenum t, const char *src) {
     GLuint s = glCreateShader(t);
@@ -144,7 +159,7 @@ static int setup(void) {
 #define G(n) if (!(*(void **)&n = dlsym(gl, #n))) { RLOG("[rotate] missing " #n "\n"); return 0; }
     G(glCreateShader) G(glShaderSource) G(glCompileShader) G(glGetShaderiv) G(glGetShaderInfoLog) G(glCreateProgram)
     G(glAttachShader) G(glBindAttribLocation) G(glLinkProgram) G(glGetProgramiv) G(glUseProgram) G(glGetUniformLocation)
-    G(glUniform1i) G(glGenTextures) G(glDeleteTextures) G(glBindTexture) G(glTexParameteri) G(glActiveTexture)
+    G(glUniform1i) G(glUniform2f) G(glGenTextures) G(glDeleteTextures) G(glBindTexture) G(glTexParameteri) G(glActiveTexture)
     G(glGenFramebuffers) G(glDeleteFramebuffers) G(glBindFramebuffer) G(glFramebufferTexture2D) G(glCheckFramebufferStatus)
     G(glViewport) G(glVertexAttribPointer) G(glEnableVertexAttribArray) G(glDrawArrays) G(glFinish) G(glGetError)
     G(glDisable) G(glClear) G(glClearColor)
@@ -167,7 +182,7 @@ static int setup(void) {
     EGLint ca[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     ctx = eglCreateContext(dpy, cfg, 0, ca);
     if (!ctx || !eglMakeCurrent(dpy, 0, 0, ctx)) { RLOG("[rotate] no surfaceless GLES2 context\n"); return 0; }
-    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs), fsh = compile(GL_FRAGMENT_SHADER, fs_sharp);
     if (!v || !f) return 0;
     prog = glCreateProgram();
     glAttachShader(prog, v);
@@ -178,6 +193,24 @@ static int setup(void) {
     GLint ok = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     if (!ok) { RLOG("[rotate] program link failed\n"); return 0; }
+    if (fsh) {   /* (no sharp program: linear instead) */
+        prog_sharp = glCreateProgram();
+        glAttachShader(prog_sharp, v);
+        glAttachShader(prog_sharp, fsh);
+        glBindAttribLocation(prog_sharp, 0, "a_position");
+        glBindAttribLocation(prog_sharp, 1, "a_texcoord");
+        glLinkProgram(prog_sharp);
+        glGetProgramiv(prog_sharp, GL_LINK_STATUS, &ok);
+        if (ok) {
+            glUseProgram(prog_sharp);
+            glUniform1i(glGetUniformLocation(prog_sharp, "u_tex"), 0);
+            u_tsize = glGetUniformLocation(prog_sharp, "u_tsize");
+            u_k = glGetUniformLocation(prog_sharp, "u_k");
+        } else {
+            RLOG("[rotate] the sharp program didn't link: linear instead\n");
+            prog_sharp = 0;
+        }
+    }
     glUseProgram(prog);
     glUniform1i(glGetUniformLocation(prog, "u_tex"), 0);
     glDisable(GL_BLEND);
@@ -270,7 +303,7 @@ void rot_forget(uint32_t fb) {
 /* where a destination pixel's texture coordinate comes from: the picture is turned clockwise by rot (90 or 270)
  * onto the panel. Buffer row 0 is GL's y = -1 in both, so (u, v) here run right and down in buffer terms. For 90:
  * the panel's (u', v') shows the picture's (v', 1 - u'); for 270: (1 - v', u'). */
-int rot_draw(const rot_src *s, const rot_dst *d, int rot, int rx, int ry, int rw, int rh, int nearest) {
+int rot_draw(const rot_src *s, const rot_dst *d, int rot, int rx, int ry, int rw, int rh, int filter) {
     if (ready <= 0) return -1;
     pthread_mutex_lock(&mu);
     EGLContext pc = eglGetCurrentContext();
@@ -286,10 +319,20 @@ int rot_draw(const rot_src *s, const rot_dst *d, int rot, int rx, int ry, int rw
         glClear(GL_COLOR_BUFFER_BIT);   /* (black borders; and a tiler then needn't read the old contents back) */
         /* the rectangle in buffer rows (down from the top) is GL's y from -1 */
         glViewport(rx, ry, rw, rh);
-        glUseProgram(prog);
+        /* the picture's width lands on the rectangle's height when turned by 90 or 270 */
+        const int side = rot == 90 || rot == 270;
+        const float pw = (float)(side ? rh : rw), ph = (float)(side ? rw : rh);
+        const int sharp = filter == ROT_SHARP && prog_sharp;
+        if (sharp) {
+            glUseProgram(prog_sharp);
+            glUniform2f(u_tsize, (GLfloat)s->w, (GLfloat)s->h);
+            float kx = (float)(int)(pw / s->w), ky = (float)(int)(ph / s->h);
+            glUniform2f(u_k, kx < 1 ? 1 : kx, ky < 1 ? 1 : ky);
+        } else
+            glUseProgram(prog);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, si->tex);
-        const GLint f = nearest ? GL_NEAREST : GL_LINEAR;
+        const GLint f = filter == ROT_NEAREST ? GL_NEAREST : GL_LINEAR;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
         /* the corners in (u', v') order: (0,0) (1,0) (0,1) (1,1) */
