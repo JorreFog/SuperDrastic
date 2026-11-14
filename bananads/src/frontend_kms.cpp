@@ -1604,6 +1604,7 @@ struct InputDev {
     bool touch = false, pointer = false;
     int panel = 1;          // a touchscreen's panel: 1 the bottom one (kms.touch), 0 the top one (the RG DS has one)
     int stick = 0;          // the left stick's half range (ABS_X/ABS_Y on a pad, not a touchscreen): 0 none
+    int stickMidX = 0, stickMidY = 0;   // its centre: (min + max) / 2 per axis (0..255 on ROCKNIX's virtual pad, rest ~128)
     int minx = 0, maxx = 0, miny = 0, maxy = 0, x = 0, y = 0;
     bool down = false, was = false;
 };
@@ -1686,9 +1687,12 @@ static std::vector<InputDev> open_inputs(const std::string& touch_name) {
             // (and the AYN Thor's middle button, KEY_F24 on gpio-keys-ayn, which InputPlumber doesn't forward: as HOME)
             bool any = bit(abs, ABS_HAT0X) || bit(keys, KEY_VOLUMEUP) || bit(sw, SW_LID) || bit(keys, BTN_Z) || bit(keys, KEY_F24);
             if (bit(abs, ABS_X) && bit(abs, ABS_Y)) {
-                input_absinfo ax{};
+                input_absinfo ax{}, ay{};
                 ioctl(fd, EVIOCGABS(ABS_X), &ax);
+                ioctl(fd, EVIOCGABS(ABS_Y), &ay);
                 dv.stick = (ax.maximum - ax.minimum) / 2;
+                dv.stickMidX = ax.minimum + (ax.maximum - ax.minimum) / 2;
+                dv.stickMidY = ay.minimum + (ay.maximum - ay.minimum) / 2;
                 any = any || dv.stick > 0;
             }
             for (int c = KEY_ESC; c < KEY_MAX && !any; c++)
@@ -2878,12 +2882,17 @@ int run_kms(Emu& emu, const Config& cfg) {
                         continue;
                     }
                     if (x.type == EV_ABS && d.stick > 0 && (x.code == ABS_X || x.code == ABS_Y)) {
-                        // the left stick as the d-pad: past 60% of its throw (its own bits: the d-pad keeps its own)
+                        // the left stick as the d-pad: past 60% of its throw from its centre (its own bits: the d-pad keeps
+                        // its own). From the centre, not 0: a 0..255 axis at rest is ~128, which read as right and down
+                        // held (the owner, 2026-11-14: "pressing down and right without me touching it")
                         const int t = d.stick * 3 / 5;
-                        if (x.code == ABS_X)
-                            stick_keys = (stick_keys & ~(KeyLeft | KeyRight)) | (x.value < -t ? KeyLeft : x.value > t ? KeyRight : 0);
-                        else
-                            stick_keys = (stick_keys & ~(KeyUp | KeyDown)) | (x.value < -t ? KeyUp : x.value > t ? KeyDown : 0);
+                        if (x.code == ABS_X) {
+                            const int v = x.value - d.stickMidX;
+                            stick_keys = (stick_keys & ~(KeyLeft | KeyRight)) | (v < -t ? KeyLeft : v > t ? KeyRight : 0);
+                        } else {
+                            const int v = x.value - d.stickMidY;
+                            stick_keys = (stick_keys & ~(KeyUp | KeyDown)) | (v < -t ? KeyUp : v > t ? KeyDown : 0);
+                        }
                         continue;
                     }
                     if (x.type == EV_ABS && x.code == ABS_HAT0X)
