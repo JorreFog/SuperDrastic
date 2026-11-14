@@ -547,11 +547,22 @@ static void make_rows(void) {
     for (int i = 0; i < n && nrows < 8; i++) rows[nrows++] = ROW_OPT + i;
 }
 
+/* BananaDS's own copy of the menu's fonts and sounds, beside it (BANANADS_DATA/rnds/...): where BananaOS's aren't there
+ * (ROCKNIX on the AYN Thor: without it the menu had no font and never opened) */
+static const char *data_file(char *buf, size_t n, const char *rel) {
+    const char *d = getenv("BANANADS_DATA");
+    if (!d || !*d) return NULL;
+    snprintf(buf, n, "%s/rnds/%s", d, rel);
+    return buf;
+}
 static int fonts_ready(void) {   /* the menu's and the pop-ups' fonts, loaded once */
+    static char own_med[300], own_reg[300], own_cjk[300];
     const char *const med[] = { getenv("BANANADS_MENU_FONT"), "/usr/share/banana/rnds/fonts/PixelifySans-Medium.ttf",
+        data_file(own_med, sizeof own_med, "fonts/PixelifySans-Medium.ttf"),
         "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/fonts/PixelifySans-Medium.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf" };
     const char *const reg[] = { "/usr/share/banana/rnds/fonts/PixelifySans-Regular.ttf",
+        data_file(own_reg, sizeof own_reg, "fonts/PixelifySans-Regular.ttf"),
         "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/fonts/PixelifySans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf" };
     static int lang_done;
@@ -559,12 +570,13 @@ static int fonts_ready(void) {   /* the menu's and the pop-ups' fonts, loaded on
         lang_done = 1;
         if (lang_init("bananads")) {
             const char *const cjk[] = { getenv("BANANADS_MENU_FONT_CJK"),
-                "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf" };
-            font_load(&F_CJK, cjk, 2);
+                "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
+                data_file(own_cjk, sizeof own_cjk, "fonts/fusion-pixel-12px-proportional-zh_hans.ttf") };
+            font_load(&F_CJK, cjk, 3);
             mlog("[menu] language %s, translated by %s\n", lang_name(), lang_by());
         }
     }
-    return font_load(&F_MED, med, 5) && font_load(&F_REG, reg, 4);
+    return font_load(&F_MED, med, 6) && font_load(&F_REG, reg, 5);
 }
 static int setup(void) {
     if (inited) return inited > 0;
@@ -582,6 +594,7 @@ static int setup(void) {
         char p[300];
         snprintf(p, sizeof p, "/usr/share/banana/rnds/sounds/%s", snd[k]);
         if (access(p, R_OK)) snprintf(p, sizeof p, "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/sounds/%s", snd[k]);
+        if (access(p, R_OK) && getenv("BANANADS_DATA")) snprintf(p, sizeof p, "%s/rnds/sounds/%s", getenv("BANANADS_DATA"), snd[k]);
         load_wav(k, p);
     }
     inited = 1;
