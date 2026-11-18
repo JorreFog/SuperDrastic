@@ -62,6 +62,9 @@ typedef struct {
     const char* (*cheat_name)(void* ctx, int i);
     int (*cheat_get)(void* ctx, int i);
     void (*cheat_set)(void* ctx, int i, int on);
+    // a screenshot of the game's next frame, both screens (the frontend's F + L2 one), the menu closed first: Quick
+    // settings' Screenshot row, where quickset.h is active (the AYN Thor's quick menu has one). Unset: no such row
+    void (*shoot)(void* ctx);
 } bmenu_host;
 
 void bmenu_init(const bmenu_host* host);  // once, before the first bmenu_run

@@ -266,7 +266,7 @@ elseif(BANANADS_KMS)
     pkg_check_modules(DRM REQUIRED IMPORTED_TARGET libdrm)
 endif()
 if(DRM_FOUND AND BANANADS_KMS)
-    target_sources(bananads PRIVATE src/frontend_kms.cpp src/cpugov.cpp src/menu.c src/lang.c src/shader.c src/rot.c src/cheats.cpp src/screenshot.cpp)
+    target_sources(bananads PRIVATE src/frontend_kms.cpp src/cpugov.cpp src/menu.c src/lang.c src/shader.c src/rot.c src/cheats.cpp src/screenshot.cpp src/quickset.cpp)
     target_link_libraries(bananads PRIVATE PkgConfig::DRM)
     target_compile_definitions(bananads PRIVATE BANANADS_KMS=1)
     # RetroAchievements (src/ra.c): SuperDrastic's rcheevos (../src/third_party/rcheevos, the same repository), a
@@ -314,6 +314,12 @@ add_test(NAME stretch COMMAND bananads-stretch-test)
 add_executable(bananads-pacephase-test tests/pacephase_test.cpp)
 target_include_directories(bananads-pacephase-test PRIVATE src)
 add_test(NAME pacephase COMMAND bananads-pacephase-test)
+
+# The in-game menu's handheld quick settings (the AYN Thor's under ROCKNIX): rows, files, tools (tests/quickset_test.cpp).
+add_executable(bananads-quickset-test tests/quickset_test.cpp src/quickset.cpp)
+target_include_directories(bananads-quickset-test PRIVATE src)
+target_link_libraries(bananads-quickset-test PRIVATE pthread)
+add_test(NAME quickset COMMAND bananads-quickset-test ${CMAKE_CURRENT_BINARY_DIR}/quickset-test)
 
 # The companion overlay's presenter against a painter made with bovl.c (tests/compoverlay_test.cpp).
 add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compoverlay.cpp src/third_party/bcomp/bovl.c)

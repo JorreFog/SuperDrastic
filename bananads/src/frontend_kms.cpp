@@ -72,6 +72,7 @@
 #include "gengis_renderer.h"
 #endif
 #include "cheats.h"
+#include "quickset.h"
 #include "screenshot.h"
 #include "menu.h"
 #include "prof.h"
@@ -1985,6 +1986,7 @@ static void mh_sound_play(void* c, int id) {
 #endif
 }
 static void mh_boost(void*, int ms) { cpugov_boost(ms); }
+static void mh_shoot(void* c) { ((MenuHost*)c)->dp->shot = true; }  // (taken as the game's next frame is committed)
 
 // ---- the emulator's settings on the menu's Quick settings page ----
 // a "key = value" (or "KEY=value") line in a settings file, replaced or added: the choice stays for the next game
@@ -2270,7 +2272,11 @@ int run_kms(Emu& emu, const Config& cfg) {
     Alsa* snd = alsa_start(emu, cfg);
     start_mark("alsa");
 #endif
-    dp.shot_dir = cfg.str("screenshot.dir", "/data/screenshots");  // F + L2's PNGs (RetroArch's go there too)
+    {   // F + L2's PNGs: BananaOS's /data/screenshots (RetroArch's go there too); ROCKNIX (no /data): its own folder
+        char sd[256];
+        qs_shot_dir("/data", "/storage/roms", sd, sizeof sd);
+        dp.shot_dir = cfg.str("screenshot.dir", sd);
+    }
     dp.shot_game = emu.game();
     GovFeed feed;
     feed.scale = emu.scale();
@@ -2344,6 +2350,17 @@ int run_kms(Emu& emu, const Config& cfg) {
         h.cheat_name = mh_cheat_name;
         h.cheat_get = mh_cheat_get;
         h.cheat_set = mh_cheat_set;
+        // the handheld's quick settings (quickset.h: ROCKNIX's BananaOS sideload, the AYN Thor), and with them a
+        // Screenshot row; elsewhere nothing changes
+        {
+            qs_paths qp;
+            qs_default_paths(&qp);
+            if (qs_setup(&qp, mh.rom.c_str())) {
+                h.shoot = mh_shoot;
+                Log(LogLevel::Info, "[menu] the handheld's quick settings: volume %s\n",
+                    qs_volume_mode() == QS_VOL_ROUTE ? "through the menu's script" : qs_volume_mode() == QS_VOL_WPCTL ? "through wpctl" : "none");
+            }
+        }
         start_mark("menu options");
         bmenu_init(&h);
         start_mark("menu init");
@@ -3078,6 +3095,7 @@ int run_kms(Emu& emu, const Config& cfg) {
 #endif
     start_mark("quit: alsa");
     if (!screenshot_wait(3000)) Log(LogLevel::Warn, "[shot] still being written at quit\n");
+    if (qs_active() && !qs_flush(3000)) Log(LogLevel::Warn, "[menu] a quick setting's tool still running at quit\n");
     start_mark("quit: screenshot");
     for (auto& d : devs) ::close(d.fd);
     if (qos >= 0) ::close(qos);

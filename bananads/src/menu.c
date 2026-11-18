@@ -36,6 +36,7 @@
 #include "third_party/stb_image.h"
 #include "lang.h"
 #include "menu.h"
+#include "quickset.h"
 #include "ra.h"
 
 static bmenu_host H;
@@ -411,21 +412,36 @@ static void when_text(time_t t, char *out, size_t n) {
  * The backlights: each panel its own (backlight1 the top, backlight0 the bottom); the row moves both by the same step,
  * shows their middle, and "<top> <bottom>" in thousandths goes to /data/banana/backlight for bananad to restore at
  * boot (before, the first backlight's raw value went there, which bananad read as thousandths). */
-static const char *BLN[2] = { "backlight1", "backlight0" };   /* top, bottom */
+static char BLN[2][64] = { "backlight1", "backlight0" };   /* top, bottom */
+/* a handheld without the RG DS's two (the AYN Thor: each DSI panel its own backlight, named after its host): the
+ * backlight tool's choice (quickset.h), the top connector's the top one */
+static void bl_names(void) {
+    if (access("/sys/class/backlight/backlight1", F_OK) == 0) return;
+    qs_paths p; qs_default_paths(&p);
+    char t[64], b[64];
+    if (qs_backlight_names(p.sys, p.top, t, b, sizeof t) > 0) {
+        snprintf(BLN[0], sizeof BLN[0], "%s", t); snprintf(BLN[1], sizeof BLN[1], "%s", b);
+        mlog("[menu] backlights: top %s, bottom %s\n", t[0] ? t : "-", b[0] ? b : "-");
+    }
+}
 static int bl_read(const char *path) { FILE *f = fopen(path, "r"); int v = -1; if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); } return v; }
 static int bl_pm(int i) {            /* a panel's level now, thousandths of its maximum (-1: none) */
-    char p[96]; snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BLN[i]); int mx = bl_read(p);
+    char p[128]; snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BLN[i]); int mx = bl_read(p);
     snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", BLN[i]); int v = bl_read(p);
     return mx > 0 && v >= 0 ? v * 1000 / mx : -1;
 }
 static void bl_set_pm(int i, int pm) {
-    char p[96]; snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BLN[i]); int mx = bl_read(p);
+    char p[128]; snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BLN[i]); int mx = bl_read(p);
     if (mx <= 0) return;
     int v = mx * pm / 1000; if (v < 1) v = 1;
     snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", BLN[i]);
     FILE *f = fopen(p, "w"); if (f) { fprintf(f, "%d\n", v); fclose(f); }
 }
+/* BananaOS's own volume script there (the RG DS, the Plus), else the one quickset.h finds (ROCKNIX: the menu's script
+ * in its view, or wpctl), else none */
+static int vol_native(void) { static int n = -1; if (n < 0) n = access("/usr/libexec/banana/volume", X_OK) == 0; return n; }
 static int volume_get(void) {         /* -1: the script gave no level (the refresh then keeps what is shown) */
+    if (!vol_native() && qs_volume_mode() != QS_VOL_NONE) return qs_volume_get();
     FILE *p = popen("/usr/libexec/banana/volume get 2>/dev/null", "r"); if (!p) return -1;
     int v = -1; if (fscanf(p, "%d", &v) != 1) v = -1;
     pclose(p);
@@ -451,7 +467,8 @@ static void *worker(void *a) {       /* the volume script and the saved brightne
         int v = w_vol, b = w_bri, r = w_read; w_vol = w_bri = -1; w_read = 0;
         pthread_mutex_unlock(&wm);
         char cmd[96];
-        if (v >= 0) {
+        if (v >= 0 && !vol_native() && qs_volume_mode() != QS_VOL_NONE) qs_volume_set(v);   /* (it keeps the level itself) */
+        else if (v >= 0) {
             snprintf(cmd, sizeof cmd, "/usr/libexec/banana/volume set %d >/dev/null 2>&1", v); if (system(cmd)) {}
             if (system("killall -HUP bananad >/dev/null 2>&1")) {}   /* it stores the level across reboots */
         }
@@ -480,10 +497,22 @@ static void backlight(int pct) {     /* at once, both panels moved by the row's 
     }
 }
 static long long bri_set_at;
+/* each screen's level on its own (Quick settings' Top screen and Bottom screen rows, where quickset.h is active: the
+ * AYN Thor's quick menu has the two), in percent */
+static int bri_s[2];
+static void bri_s_read(void) { for (int i = 0; i < 2; i++) { int v = bl_pm(i); bri_s[i] = v > 0 ? (v + 5) / 10 : 0; } }
 static int bri_set(int v) {          /* 1 if it changed */
     v = v < 5 ? 5 : v > 100 ? 100 : v;
     if (v == bri) return 0;
     bri = v; backlight(bri); bri_changed = 1; bri_set_at = now_ms();
+    if (qs_active()) bri_s_read();
+    return 1;
+}
+static int bri_screen_set(int i, int v) {   /* 1 if it changed; the both-screens row's middle follows */
+    v = v < 5 ? 5 : v > 100 ? 100 : v;
+    if (v == bri_s[i]) return 0;
+    bri_s[i] = v; bl_set_pm(i, v * 10); bri_changed = 1; bri_set_at = now_ms();
+    bri = brightness_get();
     return 1;
 }
 /* the brightness changed in this menu, into /data/banana/backlight ("<top> <bottom>" in thousandths, bananad's file)
@@ -493,6 +522,7 @@ static void bri_save_now(void) {
     bri_changed = 0;
     int t = bl_pm(0), u = bl_pm(1);
     if (t <= 0 && u <= 0) return;
+    if (qs_active()) { qs_backlight_keep(t, u); return; }   /* (ROCKNIX: the menu's tool keeps it, and ROCKNIX's settings) */
     FILE *f = fopen("/data/banana/backlight", "w");
     if (f) { fprintf(f, "%d %d\n", t > 0 ? t : u, u > 0 ? u : t); fflush(f); fsync(fileno(f)); fclose(f); }
 }
@@ -536,12 +566,27 @@ static canvas CV[2];
 static int pw[2], ph[2];
 
 /* rows of Quick settings that exist on this setup */
-enum { ROW_VOL, ROW_BRI, ROW_MIC, ROW_CHEAT, ROW_OPT = 100 };   /* ROW_OPT + i: the emulator's option i (bmenu_host's opt_*) */
-static int rows[8], nrows;
+enum { ROW_VOL, ROW_BRI, ROW_MIC, ROW_CHEAT, ROW_BRI_TOP, ROW_BRI_BOT, ROW_OPT = 100, ROW_QS = 200 };   /* ROW_OPT + i: the emulator's option i (bmenu_host's opt_*); ROW_QS + i: quickset.h's row i */
+#define MAXROWS 16
+#define SET_VIS 8                               /* Quick settings' rows on screen at once (more: it scrolls) */
+static int rows[MAXROWS], nrows, top_set;
 #define CHEAT_ROWS 7                            /* the Cheats page's rows on screen at once */
 static int sel_cheat, top_cheat;
 static void make_rows(void) {
-    nrows = 0; rows[nrows++] = ROW_VOL; rows[nrows++] = ROW_BRI; rows[nrows++] = ROW_MIC;
+    nrows = 0; top_set = 0;
+    if (qs_active()) {   /* (ROCKNIX's BananaOS sideload, the AYN Thor: the handheld's quick settings as well) */
+        qs_refresh(); bri_s_read();
+        rows[nrows++] = ROW_VOL;
+        if (bl_pm(0) >= 0 && bl_pm(1) >= 0) { rows[nrows++] = ROW_BRI_TOP; rows[nrows++] = ROW_BRI_BOT; } else rows[nrows++] = ROW_BRI;
+        for (int i = 0, n = qs_count(); i < n && nrows < MAXROWS; i++)
+            if (qs_kind(i) != QS_SHOT || H.shoot) rows[nrows++] = ROW_QS + i;
+        rows[nrows++] = ROW_MIC;
+        if (H.cheat_count && nrows < MAXROWS) rows[nrows++] = ROW_CHEAT;
+        int n = H.opt_count ? H.opt_count(H.ctx) : 0;
+        for (int i = 0; i < n && nrows < MAXROWS; i++) rows[nrows++] = ROW_OPT + i;
+        return;
+    }
+    rows[nrows++] = ROW_VOL; rows[nrows++] = ROW_BRI; rows[nrows++] = ROW_MIC;
     if (H.cheat_count) rows[nrows++] = ROW_CHEAT;
     int n = H.opt_count ? H.opt_count(H.ctx) : 0;
     for (int i = 0; i < n && nrows < 8; i++) rows[nrows++] = ROW_OPT + i;
@@ -588,6 +633,7 @@ static int setup(void) {
         if (!(CV[i].px = malloc((size_t)pw[i] * ph[i] * 4))) return 0;
     }
     if (!(bgtop = malloc((size_t)pw[0] * ph[0] * 4))) return 0;
+    bl_names();
     if (!fonts_ready()) { mlog("[menu] no font\n"); return 0; }
     const char *snd[SND_N] = { "scroll.wav", "select.wav", "back.wav" };
     for (int k = 0; k < SND_N; k++) {
@@ -801,7 +847,7 @@ static void draw_top(void) {
 
 /* ---------- bottom panel ---------- */
 typedef struct { int x0, y0, x1, y1; } rect;
-static rect R_TILE[6], R_SLOT[NSLOT], R_ROW[8], R_BAR[8], R_FOOT_L, R_FOOT_R, R_HEAD_B, R_DLG_B, R_DLG_A, R_DLG_X, R_UNDO, R_MBRI, R_MBRI_BAR, R_KEYS;
+static rect R_TILE[6], R_SLOT[NSLOT], R_ROW[MAXROWS], R_BAR[MAXROWS], R_FOOT_L, R_FOOT_R, R_HEAD_B, R_DLG_B, R_DLG_A, R_DLG_X, R_UNDO, R_MBRI, R_MBRI_BAR, R_KEYS;
 static int in_rect(rect r, int x, int y) { return x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1; }
 
 static void keycap(canvas *c, int x, int y, int sz, const char *k) {   /* the theme's light square with a button letter */
@@ -949,22 +995,33 @@ static void draw_bottom(void) {
     } else if (s == SC_SET) {
         draw_header(c, "Quick settings", "changes apply at once", 1);
         int y = gy0, rh = nrows > 6 ? S(38) : nrows > 3 ? S(48) : S(54), gap = nrows > 6 ? S(5) : nrows > 3 ? S(6) : S(10);
-        for (int r = 0; r < nrows; r++) {
+        /* more rows than fit (the AYN Thor's handheld rows): a window of SET_VIS round the selected one */
+        if (sel_set < top_set) top_set = sel_set;
+        if (sel_set >= top_set + SET_VIS) top_set = sel_set - SET_VIS + 1;
+        if (top_set > 0 && top_set > nrows - SET_VIS) top_set = nrows > SET_VIS ? nrows - SET_VIS : 0;
+        for (int r = 0; r < nrows; r++) { R_ROW[r] = (rect){ 0, 0, 0, 0 }; R_BAR[r] = (rect){ 0, 0, 0, 0 }; }
+        for (int r = top_set; r < nrows && r < top_set + SET_VIS; r++) {
             int sel = r == sel_set, id = rows[r];
-            R_ROW[r] = (rect){ gx0, y, gx1, y + rh }; R_BAR[r] = (rect){ 0, 0, 0, 0 };
-            if (id == ROW_VOL || id == ROW_BRI) {
-                level_row(c, gx0, y, gx1, rh, sel, id == ROW_VOL ? IC_VOL : IC_SUN, id == ROW_VOL ? "Volume" : "Brightness",
-                          id == ROW_VOL ? vol : bri, &R_BAR[r]);
+            R_ROW[r] = (rect){ gx0, y, gx1, y + rh };
+            if (id == ROW_VOL || id == ROW_BRI || id == ROW_BRI_TOP || id == ROW_BRI_BOT) {
+                level_row(c, gx0, y, gx1, rh, sel, id == ROW_VOL ? IC_VOL : IC_SUN,
+                          id == ROW_VOL ? "Volume" : id == ROW_BRI ? "Brightness" : id == ROW_BRI_TOP ? "Top screen" : "Bottom screen",
+                          id == ROW_VOL ? vol : id == ROW_BRI ? bri : bri_s[id == ROW_BRI_BOT], &R_BAR[r]);
                 y += rh + gap; continue;
             }
             box(c, gx0, y, gx1, y + rh, S(10), bw, sel ? C_LIGHT : C_LINE, sel ? C_BLUE : C_PANEL);
-            const char *const *ic = id == ROW_MIC ? IC_MIC : IC_SLIDERS;
+            const char *const *ic = id == ROW_MIC ? IC_MIC : id >= ROW_QS && qs_kind(id - ROW_QS) == QS_SHOT ? IC_SAVE : IC_SLIDERS;
             int k = S(2) < 2 ? 2 : S(2);
             bitmap(c, ic, 12, gx0 + S(16), y + (rh - 12 * k) / 2, k, sel ? C_ONSEL : C_LIGHT);
-            const char *lab = id == ROW_MIC ? "Microphone" : id == ROW_CHEAT ? "Cheats" : H.opt_label(H.ctx, id - ROW_OPT);
+            const char *lab = id == ROW_MIC ? "Microphone" : id == ROW_CHEAT ? "Cheats" : id >= ROW_QS ? qs_label(id - ROW_QS) : H.opt_label(H.ctx, id - ROW_OPT);
             text(c, &F_MED, lab, gx0 + S(56), y + (rh - S(20)) / 2.0f - S(1), S(20), sel ? C_ONSEL : C_LIGHT, 0, 0);
             char v[32] = "";
-            if (id == ROW_MIC) snprintf(v, sizeof v, "Test / blow");
+            if (id >= ROW_QS) {
+                int q = id - ROW_QS;
+                if (qs_values(q) > 0) { snprintf(v, sizeof v, "< %s >", lang_tr(qs_value_name(q, qs_get(q)))); lang_keep(v); }
+                else snprintf(v, sizeof v, "Both screens");
+            }
+            else if (id == ROW_MIC) snprintf(v, sizeof v, "Test / blow");
             else if (id == ROW_CHEAT) {
                 int n = H.cheat_count(H.ctx), on = 0;
                 for (int i = 0; i < n; i++) on += H.cheat_get(H.ctx, i) != 0;
@@ -974,13 +1031,26 @@ static void draw_bottom(void) {
             text(c, &F_MED, v, gx1 - S(18), y + (rh - S(20)) / 2.0f - S(1), S(20), sel ? C_ONSEL : C_CYAN, 0, 2);
             y += rh + gap;
         }
+        if (nrows > SET_VIS) {   /* where in the list: a thin bar at the right edge, as the Cheats page's */
+            int ty0 = gy0, ty1 = gy0 + SET_VIS * (rh + gap) - gap, th = (ty1 - ty0) * SET_VIS / nrows; if (th < S(12)) th = S(12);
+            int t0 = ty0 + (int)((long long)(ty1 - ty0 - th) * top_set / (nrows - SET_VIS));
+            fill(c, gx1 + S(6), t0, gx1 + S(10), t0 + th, C_GREY, 1.0f);
+        }
         const char *help = "";
+        int qk = rows[sel_set] >= ROW_QS ? qs_kind(rows[sel_set] - ROW_QS) : -1;
         switch (rows[sel_set]) {
         case ROW_VOL: help = "Left / right to change, or tap the bar"; break;
         case ROW_BRI: help = "Left / right to change, both screens"; break;
+        case ROW_BRI_TOP: case ROW_BRI_BOT: help = "Left / right to change, or tap the bar"; break;
         case ROW_MIC: help = "A live meter of the mic, and a blow for games that ask for one"; break;
         case ROW_CHEAT: help = "Action Replay codes for this game: A to see them"; break;
-        default: help = "Left / right to change: it applies at once, and stays for the next game"; break;
+        default:
+            help = qk == QS_PERF ? "The clocks for this game: left / right, kept for it"
+                 : qk == QS_FAN ? "How soon and how hard the fan spins: left / right"
+                 : qk == QS_LEDS ? "The lights round the sticks: left / right"
+                 : qk == QS_SHOT ? "A: back to the game, and a picture of both screens"
+                 : "Left / right to change: it applies at once, and stays for the next game";
+            break;
         }
         text(c, &F_REG, help, gx0 + S(4), y + S(6), S(16), C_GREY, gx1 - gx0, 0);
     }
@@ -1183,7 +1253,11 @@ static void activate(void) {
     case SC_OVERWRITE: do_save(sel_slot); break;
     case SC_LOAD: if (SL[sel_slot].used) do_load(sel_slot); else play(SND_BACK); break;
     case SC_SET:
-        if (rows[sel_set] == ROW_MIC) { scr = SC_MIC; play(SND_SELECT); dirty_bot = 1; }
+        if (rows[sel_set] >= ROW_QS && qs_kind(rows[sel_set] - ROW_QS) == QS_SHOT && H.shoot) {
+            /* the game's next frame, the menu gone (BananaDS's F + L2 screenshot) */
+            play(SND_SELECT); close_menu(); H.shoot(H.ctx);
+        }
+        else if (rows[sel_set] == ROW_MIC) { scr = SC_MIC; play(SND_SELECT); dirty_bot = 1; }
         else if (rows[sel_set] == ROW_CHEAT) { scr = SC_CHEAT; sel_cheat = top_cheat = 0; play(SND_SELECT); dirty_bot = 1; }
         else play(SND_SELECT);
         break;
@@ -1229,6 +1303,11 @@ static void adjust(int d) {                     /* left/right on a Quick setting
     int id = rows[sel_set];
     if (id == ROW_VOL) { int v = vol + d * 5; v = v < 0 ? 0 : v > 100 ? 100 : v; if (v != vol) { vol = v; want(vol, -1); play(SND_MOVE); dirty_bot = 1; } }
     else if (id == ROW_BRI) { if (bri_set(bri + d * 5)) { play(SND_MOVE); dirty_bot = 1; } }
+    else if (id == ROW_BRI_TOP || id == ROW_BRI_BOT) { int i = id == ROW_BRI_BOT; if (bri_screen_set(i, bri_s[i] + d * 5)) { play(SND_MOVE); dirty_bot = 1; } }
+    else if (id >= ROW_QS) {                    /* a handheld choice: the next value, round the list */
+        int q = id - ROW_QS, n = qs_values(q);
+        if (n > 1) { qs_set(q, (qs_get(q) + d + n) % n); play(SND_MOVE); dirty_bot = 1; }
+    }
     else if (id >= ROW_OPT) {                   /* an emulator option: the next value, round the list */
         int i = id - ROW_OPT, n = H.opt_values(H.ctx, i);
         if (n > 1) { int v = (H.opt_get(H.ctx, i) + d + n) % n; H.opt_set(H.ctx, i, v); play(SND_MOVE); dirty_bot = 1; }
@@ -1292,11 +1371,12 @@ static void tap(int px, int py) {               /* a touch-down on the bottom pa
         for (int r = 0; r < nrows; r++) if (in_rect(R_ROW[r], px, py)) {
             if (sel_set != r) { sel_set = r; dirty_bot = 1; }
             int id = rows[r];
-            if ((id == ROW_VOL || id == ROW_BRI) && in_rect(R_BAR[r], px, py)) {
+            if ((id == ROW_VOL || id == ROW_BRI || id == ROW_BRI_TOP || id == ROW_BRI_BOT) && in_rect(R_BAR[r], px, py)) {
                 int v = bar_value(R_BAR[r], px, &CV[1]);
-                if (id == ROW_VOL) { vol = v; want(vol, -1); } else bri_set(v);
+                if (id == ROW_VOL) { vol = v; want(vol, -1); } else if (id == ROW_BRI) bri_set(v); else bri_screen_set(id == ROW_BRI_BOT, v);
                 play(SND_MOVE); dirty_bot = 1;
-            } else if (id == ROW_MIC) activate();
+            } else if (id >= ROW_QS) { sel_set = r; if (qs_values(id - ROW_QS) > 0) adjust(1); else activate(); }
+            else if (id == ROW_MIC) activate();
             else if (id == ROW_CHEAT) activate();
             else if (id >= ROW_OPT) { sel_set = r; adjust(1); }
             else play(SND_MOVE);
@@ -1360,7 +1440,7 @@ int bmenu_run(int start) {
             bt = now_ms(); int n = 0, sum = 0;
             for (int i = 0; i < 2; i++) { int v = bl_pm(i); if (v > 0) { sum += v; n++; } }
             int b = n ? (sum / n + 5) / 10 : bri;
-            if (b - bri >= 3 || bri - b >= 3) { bri = brightness_get(); dirty_bot = 1; } } }
+            if (b - bri >= 3 || bri - b >= 3) { bri = brightness_get(); if (qs_active()) bri_s_read(); dirty_bot = 1; } } }
         /* a charger plugged in or out while the menu is open: the bolt within a second, not at the clock's next redraw */
         { static long long ct; static int chg_was = -1; if (now_ms() - ct >= 1000 && H.battery) { ct = now_ms(); int ch = 0; H.battery(H.ctx, &ch);
             if (chg_was >= 0 && ch != chg_was) dirty_top = 1; chg_was = ch; } }
