@@ -19,6 +19,12 @@ int lang_active(void);
 const char *lang_name(void);        /* "简体中文" */
 const char *lang_by(void);          /* "Majirefy": who translated it (the file's translated-by), "" for English */
 
+/* a key of BananaOS's menu's settings.conf ("theme", "accent", "language"): 1 and its value in out, 0 when it isn't
+ * there. The file: BANANADS_BANANA_SETTINGS, else /data/banana/settings.conf (BananaOS's own image), else
+ * /storage/.config/banana-data/banana/settings.conf (the menu sideloaded on ROCKNIX: the AYN Thor, where the emulators
+ * run in ROCKNIX's view and /data isn't there) */
+int banana_setting(const char *key, char *out, unsigned long n);
+
 /* the text to show for s: its translation, or s itself; the pointer stays valid */
 const char *lang_tr(const char *s);
 /* s is a piece of a line already looked up (wrapped, cut short): lang_tr gives it back as it is, without listing it */

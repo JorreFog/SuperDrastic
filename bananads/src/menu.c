@@ -170,7 +170,7 @@ static const char *const DIG[10][7] = {
 
 /* ---------- text (stb_truetype) ---------- */
 typedef struct { stbtt_fontinfo f; unsigned char *data; int ok; float asc; } font;   /* asc: per pixel of size */
-static font F_MED, F_REG;
+static font F_MED, F_REG, F_INTER;   /* (F_INTER: the Thor OLED theme's body text, its pop-ups' second line) */
 /* A translation's characters that Pixelify lacks (Chinese) come from Fusion Pixel 12px, a pixel font: drawn at a whole
  * multiple of its 12 px in the panel's pixels, at whole-pixel positions, so it stays sharp (lang.h) */
 static font F_CJK;
@@ -621,7 +621,15 @@ static int fonts_ready(void) {   /* the menu's and the pop-ups' fonts, loaded on
             mlog("[menu] language %s, translated by %s\n", lang_name(), lang_by());
         }
     }
-    return font_load(&F_MED, med, 6) && font_load(&F_REG, reg, 5);
+    if (!font_load(&F_MED, med, 6) || !font_load(&F_REG, reg, 5)) return 0;
+    {   /* Inter, for the Thor OLED theme's pop-ups (else F_REG): BananaOS's menu's, also through its overlay on ROCKNIX */
+        static int tried; static char own_inter[300];
+        if (!tried) { tried = 1;
+            const char *const inter[] = { "/usr/share/banana/banana/fonts/Inter-Regular.ttf",
+                "/run/banana-root/usr/share/banana/banana/fonts/Inter-Regular.ttf", data_file(own_inter, sizeof own_inter, "fonts/Inter-Regular.ttf") };
+            if (!font_load(&F_INTER, inter, 3)) F_INTER = F_REG; }
+    }
+    return 1;
 }
 static int setup(void) {
     if (inited) return inited > 0;
@@ -1501,11 +1509,62 @@ static int ov_make(ovpic *o, int w, int h, int x, int y, float sc, void (*f)(can
     o->w = w; o->h = h; o->x = x; o->y = y;
     return 1;
 }
-/* ROCKNIXDS's card: a light border, the panel inside with the theme's dots */
+/* The look: ROCKNIXDS's card, or - with BananaOS's Thor theme in the menu's settings.conf ("theme" thor-*, the AYN
+ * Thor's own) - the Thor OLED theme's "material" card, as banana-ui draws its banner and level pill (Settings::mpaint
+ * "card": the dark gradient matTop / matMid at 0.7 / matLow, a 2 px lit line along its top, a 2 px hairline, radius
+ * 24 of the 1920-wide design), the title in the theme's accent (Settings > Accent colour, the Thor theme's own
+ * colours), the second line in Inter in the theme's ink. Read once, again after bmenu_restyle. */
+#define M_TOP 0x1f1e1b
+#define M_MID 0x141311
+#define M_LOW 0x100f0e
+#define M_INK 0xefe9de
+static int ov_mat = -1;                     /* -1: not read yet */
+static uint32_t ov_acc = C_BLUE, ov_acc_light = C_CYAN;
+static void ov_style(void) {
+    if (ov_mat >= 0) return;
+    char th[64] = "", ac[32] = "";
+    banana_setting("theme", th, sizeof th);
+    const char *t = !strncmp(th, "user:", 5) ? th + 5 : th;
+    ov_mat = !strncmp(t, "thor-", 5);
+    banana_setting("accent", ac, sizeof ac);
+    /* the Thor OLED theme's accents (its "accents"), each with the light tint its bars use */
+    static const struct { const char *n; uint32_t c, l; } A[] = { { "yellow", 0xf0b429, 0xffe68a }, { "green", 0x9be15d, 0xd2f2b6 },
+        { "blue", 0x4cb8ff, 0xb7e1ff }, { "red", 0xff6f61, 0xffb8b0 }, { "purple", 0xa98bff, 0xddd0ff }, { "pink", 0xec6fa8, 0xffc6e0 } };
+    ov_acc = C_BLUE; ov_acc_light = C_CYAN;
+    if (ov_mat) for (unsigned i = 0; i < sizeof A / sizeof *A; i++) if (!strcmp(ac, A[i].n)) { ov_acc = A[i].c; ov_acc_light = A[i].l; }
+    mlog("[menu] pop-ups: %s, accent %06x\n", ov_mat ? "Thor OLED material" : "ROCKNIXDS", ov_acc);
+}
+static uint32_t mix(uint32_t a, uint32_t b, float t) {
+    int r = (int)lroundf(((a >> 16) & 255) * (1 - t) + ((b >> 16) & 255) * t), g = (int)lroundf(((a >> 8) & 255) * (1 - t) + ((b >> 8) & 255) * t),
+        bl = (int)lroundf((a & 255) * (1 - t) + (b & 255) * t);
+    return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)bl;
+}
+static void mcard(canvas *c, int x0, int y0, int x1, int y1) {
+    /* (the design's px are the 1920-wide top screen's; the canvas's units are 640 wide, c->s device px each) */
+    float rad = 24 * c->s / 3.0f; if (rad > (y1 - y0) / 2.0f) rad = (y1 - y0) / 2.0f;
+    float ring = fmaxf(1.0f, roundf(2 * c->s / 3.0f)), lit = ring;
+    const float h = (float)(y1 - y0);
+    for (int y = y0; y < y1; y++) {
+        float t = (y - y0 + 0.5f) / h;
+        uint32_t row = t < 0.7f ? mix(M_TOP, M_MID, t / 0.7f) : mix(M_MID, M_LOW, (t - 0.7f) / 0.3f);
+        if (y - y0 < ring + lit && y - y0 >= ring) row = mix(row, 0xfffaf0, 0x12 / 255.0f);   /* the lit line under the top hairline */
+        for (int x = x0; x < x1; x++) {
+            float cov = rr_cov(x + 0.5f, y + 0.5f, (float)x0, (float)y0, (float)x1, (float)y1, rad);
+            if (cov <= 0) continue;
+            float in = rr_cov(x + 0.5f, y + 0.5f, x0 + ring, y0 + ring, x1 - ring, y1 - ring, fmaxf(rad - ring, 1.0f));
+            uint32_t col = in >= 1 ? row : mix(row, M_INK, (0x14 / 255.0f) * (1 - in));   /* the hairline round it */
+            blendpx(c, x, y, col, cov);
+        }
+    }
+}
+/* the pop-up's card: ROCKNIXDS's (a light border, the panel inside with the theme's dots), or the Thor's material */
 static void ov_card(canvas *c, int x0, int y0, int x1, int y1) {
+    ov_style();
+    if (ov_mat) { mcard(c, x0, y0, x1, y1); return; }
     int bw = S(2) < 2 ? 2 : S(2);
     dotbox(c, x0, y0, x1, y1, (float)S(10), bw, C_LIGHT, C_PANEL, C_DOT);
 }
+void bmenu_restyle(void) { ov_mat = -1; ov_built_pct = -2; of_built = -2; }
 /* text whose baseline is at y (ui.c's draw_text) */
 static void ov_text(canvas *c, font *F, const char *t, float x, float base, float px, uint32_t rgb, float maxw) {
     text(c, F, t, x, base - F->asc * px, px, rgb, maxw, 0);
@@ -1524,12 +1583,18 @@ static void ov_draw_popup(canvas *c) {
         draw_img(c, img, iw, ih, x0 + S(8) + bw, y0 + S(8) + bw, bs - 2 * bw, (float)S(4));
         stbi_image_free(img);
     } else {     /* no badge: a tile in the accent colour, a star for an unlock, else an "i" */
-        rrect(c, x0 + S(8), y0 + S(8), x0 + S(8) + bs, y0 + S(8) + bs, (float)S(6), op_accent, 1.0f);
+        rrect(c, x0 + S(8), y0 + S(8), x0 + S(8) + bs, y0 + S(8) + bs, (float)S(6), ov_mat && op_accent == C_CYAN ? ov_acc : op_accent, 1.0f);
         int k = bs / 14 > 0 ? bs / 14 : 1;
         bitmap(c, op_accent == 0xffd84a ? PX_STAR : PX_INFO, 9, x0 + S(8) + (bs - 9 * k) / 2, y0 + S(8) + (bs - 9 * k) / 2, k, 0x12181f);
     }
     tx = x0 + S(8) + bs + S(12);
     float maxw = (float)(x1 - S(14) - tx);
+    if (ov_mat) {   /* the Thor's: the title in the accent (an achievement's own colour kept), the line in Inter, the ink */
+        uint32_t tc = op_accent == C_CYAN ? ov_acc : op_accent;
+        ov_text(c, &F_MED, op_l1, (float)tx, (float)(y0 + S(26)), (float)S(17), tc, maxw);
+        ov_text(c, &F_INTER, op_l2, (float)tx, (float)(y0 + S(52)), (float)S(18), M_INK, maxw);
+        return;
+    }
     ov_text(c, &F_MED, op_l1, (float)tx, (float)(y0 + S(26)), (float)S(17), op_accent, maxw);
     ov_text(c, &F_REG, op_l2, (float)tx, (float)(y0 + S(52)), (float)S(20), C_LIGHT, maxw);
 }

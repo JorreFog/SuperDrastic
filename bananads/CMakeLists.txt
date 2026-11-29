@@ -326,6 +326,12 @@ add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compover
 target_include_directories(bananads-compoverlay-test PRIVATE src)
 add_test(NAME compoverlay COMMAND bananads-compoverlay-test)
 
+# The in-game pop-ups' look: ROCKNIXDS's card, or the Thor OLED theme's material card (tests/overlay_test.cpp).
+add_executable(bananads-overlay-test tests/overlay_test.cpp src/menu.c src/lang.c src/quickset.cpp)
+target_include_directories(bananads-overlay-test PRIVATE src)
+target_link_libraries(bananads-overlay-test PRIVATE pthread m)
+add_test(NAME overlay COMMAND bananads-overlay-test ${CMAKE_CURRENT_BINARY_DIR}/overlay-test)
+
 # BananaJIT's encoder against LLVM's assembler (runs on any host: it only encodes).
 add_executable(bananads-jit-encodings tests/jit_encodings.cpp)
 target_include_directories(bananads-jit-encodings PRIVATE jit)

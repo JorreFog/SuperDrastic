@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <strings.h>
 
 typedef struct { const char *text; int len, slot, named; } piece;   /* text: into the pattern's own string */
@@ -117,22 +118,30 @@ static int by_fixed(const void *a, const void *b) {
     return fa != fb ? fb - fa : *(const int *)a - *(const int *)b;   /* (stable: the file's order among equals) */
 }
 
-static void setting(char *out, size_t n) {
-    const char *e = getenv("BANANA_LANGUAGE");
-    if (e && *e) { snprintf(out, n, "%s", e); return; }
-    snprintf(out, n, "en");
-    FILE *f = fopen("/data/banana/settings.conf", "r"); if (!f) return;
-    char l[256];
+int banana_setting(const char *key, char *out, unsigned long n) {
+    const char *e = getenv("BANANADS_BANANA_SETTINGS");
+    const char *paths[] = { e && *e ? e : NULL, "/data/banana/settings.conf", "/storage/.config/banana-data/banana/settings.conf" };
+    FILE *f = NULL;
+    for (int i = 0; i < 3 && !f; i++) if (paths[i]) { f = fopen(paths[i], "r"); if (f || (i == 0 && e && *e)) break; }   /* (a file the variable names but that isn't there: none) */
+    if (!f) return 0;
+    char l[256]; size_t kl = strlen(key); int got = 0;
     while (fgets(l, sizeof l, f)) {
         char *p = l; while (*p == ' ' || *p == '\t') p++;
-        if (strncmp(p, "language", 8)) continue;
-        p += 8; while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, key, kl)) continue;
+        p += kl; while (*p == ' ' || *p == '\t') p++;
         if (*p != '=') continue;
         p++; while (*p == ' ' || *p == '\t') p++;
         char *e2 = p + strcspn(p, " \t\r\n"); *e2 = 0;
-        if (*p) snprintf(out, n, "%s", p);
+        if (*p) { snprintf(out, n, "%s", p); got = 1; }   /* (the last one wins, as in the menu) */
     }
     fclose(f);
+    return got;
+}
+
+static void setting(char *out, size_t n) {
+    const char *e = getenv("BANANA_LANGUAGE");
+    if (e && *e) { snprintf(out, n, "%s", e); return; }
+    if (!banana_setting("language", out, n)) snprintf(out, n, "en");
 }
 
 int lang_init(const char *part) {
@@ -143,7 +152,10 @@ int lang_init(const char *part) {
     done = 1;
     active = 0;
     if (!strcmp(c, "en")) { pthread_mutex_unlock(&mu); return 0; }
-    const char *dir = getenv("BANANA_LANG_DIR"); if (!dir || !*dir) dir = "/usr/share/banana/lang";
+    const char *dir = getenv("BANANA_LANG_DIR");
+    /* (the menu sideloaded on ROCKNIX - the AYN Thor - keeps its files in its overlay, which ROCKNIX's view, where the
+     * emulators run, sees at /run/banana-root) */
+    if (!dir || !*dir) { struct stat st; dir = stat("/usr/share/banana/lang", &st) == 0 ? "/usr/share/banana/lang" : "/run/banana-root/usr/share/banana/lang"; }
     char path[256]; snprintf(path, sizeof path, "%s/%s.tsv", dir, c);
     FILE *f = fopen(path, "r");
     if (!f) { pthread_mutex_unlock(&mu); return 0; }
