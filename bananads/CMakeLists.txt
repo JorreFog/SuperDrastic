@@ -332,6 +332,14 @@ target_include_directories(bananads-overlay-test PRIVATE src)
 target_link_libraries(bananads-overlay-test PRIVATE pthread m)
 add_test(NAME overlay COMMAND bananads-overlay-test ${CMAKE_CURRENT_BINARY_DIR}/overlay-test)
 
+# The in-game menu as BananaOS' Game menu (tabs, the Game page, States' X, the quit question; tests/gamemenu_test.cpp):
+# its fonts from BANANADS_DATA (BananaOS' ui/assets), skipped (77) without them
+add_executable(bananads-gamemenu-test tests/gamemenu_test.cpp src/menu.c src/lang.c src/quickset.cpp)
+target_include_directories(bananads-gamemenu-test PRIVATE src)
+target_link_libraries(bananads-gamemenu-test PRIVATE pthread m)
+add_test(NAME gamemenu COMMAND bananads-gamemenu-test ${CMAKE_CURRENT_BINARY_DIR}/gamemenu-test)
+set_tests_properties(gamemenu PROPERTIES SKIP_RETURN_CODE 77)
+
 # BananaJIT's encoder against LLVM's assembler (runs on any host: it only encodes).
 add_executable(bananads-jit-encodings tests/jit_encodings.cpp)
 target_include_directories(bananads-jit-encodings PRIVATE jit)

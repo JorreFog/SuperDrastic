@@ -557,8 +557,10 @@ static void play(int id) { if (snd_ok[id] && H.sound_play) H.sound_play(H.ctx, i
 /* ---------- state ---------- */
 enum { SC_MAIN, SC_SAVE, SC_LOAD, SC_SET, SC_QUIT, SC_OVERWRITE, SC_BUSY, SC_MIC, SC_RESTART, SC_CHEAT, SC_QUIT_NOSAVE, SC_KEYS };
 static int enabled = -1, inited, open_, scr, sel_main, sel_slot, sel_set, dirty_top, dirty_bot;
-#define MAIN_BRI 6                                /* sel_main: the main page's Brightness row, under the tiles */
-static int main_col;                              /* the tiles' column the d-pad came down from (back up to it) */
+/* the Game page (BananaOS' Game menu's look, the AYN Thor's): sel_main 0 Resume, 1-4 the tiles (Save, Load, Restart,
+ * Quit); the menu's pages are tabs, L / R between them: Game, States (the slots: A loads, X saves there), Cheats where
+ * the emulator has them, Settings (the quick settings) */
+static int ow_back = SC_SAVE;                     /* where a Replace question's Cancel goes back to (Save, or States' X) */
 static char busy_msg[96];
 
 static uint32_t *bgtop;                         /* the game's top frame, dimmed (panel size) */
@@ -580,14 +582,12 @@ static void make_rows(void) {
         if (bl_pm(0) >= 0 && bl_pm(1) >= 0) { rows[nrows++] = ROW_BRI_TOP; rows[nrows++] = ROW_BRI_BOT; } else rows[nrows++] = ROW_BRI;
         for (int i = 0, n = qs_count(); i < n && nrows < MAXROWS; i++)
             if (qs_kind(i) != QS_SHOT || H.shoot) rows[nrows++] = ROW_QS + i;
-        rows[nrows++] = ROW_MIC;
-        if (H.cheat_count && nrows < MAXROWS) rows[nrows++] = ROW_CHEAT;
+        rows[nrows++] = ROW_MIC;   /* (the cheats: their own tab now)*/
         int n = H.opt_count ? H.opt_count(H.ctx) : 0;
         for (int i = 0; i < n && nrows < MAXROWS; i++) rows[nrows++] = ROW_OPT + i;
         return;
     }
     rows[nrows++] = ROW_VOL; rows[nrows++] = ROW_BRI; rows[nrows++] = ROW_MIC;
-    if (H.cheat_count) rows[nrows++] = ROW_CHEAT;
     int n = H.opt_count ? H.opt_count(H.ctx) : 0;
     for (int i = 0; i < n && nrows < 8; i++) rows[nrows++] = ROW_OPT + i;
 }
@@ -855,7 +855,7 @@ static void draw_top(void) {
 
 /* ---------- bottom panel ---------- */
 typedef struct { int x0, y0, x1, y1; } rect;
-static rect R_TILE[6], R_SLOT[NSLOT], R_ROW[MAXROWS], R_BAR[MAXROWS], R_FOOT_L, R_FOOT_R, R_HEAD_B, R_DLG_B, R_DLG_A, R_DLG_X, R_UNDO, R_MBRI, R_MBRI_BAR, R_KEYS;
+static rect R_TILE[6], R_SLOT[NSLOT], R_ROW[MAXROWS], R_BAR[MAXROWS], R_FOOT_L, R_FOOT_R, R_HEAD_B, R_DLG_B, R_DLG_A, R_DLG_X, R_UNDO, R_KEYS, R_SAVEHERE;
 static int in_rect(rect r, int x, int y) { return x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1; }
 
 static void keycap(canvas *c, int x, int y, int sz, const char *k) {   /* the theme's light square with a button letter */
@@ -875,8 +875,8 @@ static rect pill(canvas *c, int x, int y, int right, const char *k, const char *
 }
 static const char *const IC_RESTART[12] = { "............", "....####.#..", "...#....##..", "..#....###..", ".#..........", ".#..........",
     ".#..........", ".#........#.", "..#......#..", "...#....#...", "....####....", "............" };
-static const char *tile_label[6] = { "Resume", "Save", "Load", "Quick settings", "Restart game", "Quit game" };
-static const char *const *tile_icon[6] = { IC_PLAY, IC_SAVE, IC_LOAD, IC_SLIDERS, IC_RESTART, IC_EXIT };
+static const char *tile_label[5] = { "Resume", "Save", "Load", "Restart", "Quit" };
+static const char *const *tile_icon[5] = { IC_PLAY, IC_SAVE, IC_LOAD, IC_RESTART, IC_EXIT };
 
 /* the Hotkeys page's rows, from the frontend when it opens */
 #define NKEYS 12
@@ -897,6 +897,38 @@ static void draw_header(canvas *c, const char *h, const char *sub, int sub_page)
     int lx0 = x + (int)hw + S(14), lx1 = c->w - S(20) - (sw > 0 ? (int)sw + S(14) : 0);
     if (lx1 > lx0) fill(c, lx0, S(27), lx1, S(30), C_LINE, 1.0f);
     if (sub && *sub) { mq_pick = 1; text(c, &F_REG, sub, c->w - S(20), S(19), S(16), C_GREY, S(300), 2); mq_pick = 0; }
+}
+/* ---------- the tabs (as BananaOS' Game menu: the game's name, the emulator, a bar of tabs, L and R at its ends) ---------- */
+enum { T_GAME, T_STATES, T_CHEATS, T_SET, T_N };
+static rect R_TAB[T_N], R_TAB_L, R_TAB_R;
+static const char *const TAB_NAME[T_N] = { "Game", "States", "Cheats", "Settings" };
+static int tab_has(int t) { return t != T_CHEATS || H.cheat_count != 0; }
+static int tab_of(int s) {
+    return s == SC_MAIN ? T_GAME : (s == SC_LOAD || s == SC_OVERWRITE) ? T_STATES : s == SC_CHEAT ? T_CHEATS
+         : (s == SC_SET || s == SC_MIC) ? T_SET : -1;
+}
+static void gm_header(canvas *c, int tab) {
+    R_HEAD_B = (rect){ 0, 0, 0, 0 };
+    mq_pick = 1; text_raw(c, &F_MED, gtitle, S(20), S(10), S(24), C_LIGHT, S(380), 0); mq_pick = 0;
+    text(c, &F_REG, "BananaDS \xc2\xb7 Paused", c->w - S(20), S(16), S(15), C_GREY, S(200), 2);
+    int y = S(48), h = S(30), kw = S(30);
+    keycap(c, S(20), y + (h - S(26)) / 2, S(26), "L");
+    keycap(c, c->w - S(20) - S(26), y + (h - S(26)) / 2, S(26), "R");
+    R_TAB_L = (rect){ 0, y - S(4), S(20) + kw + S(4), y + h + S(4) };
+    R_TAB_R = (rect){ c->w - S(20) - kw - S(4), y - S(4), c->w, y + h + S(4) };
+    int n = 0; float tw[T_N] = {0}, total = 0;
+    for (int t = 0; t < T_N; t++) if (tab_has(t)) { tw[t] = text_w(&F_MED, TAB_NAME[t], S(19), 99); total += tw[t]; n++; }
+    float x0 = S(20) + kw + S(20), x1 = c->w - S(20) - kw - S(20), gap = n > 1 ? (x1 - x0 - total) / (n - 1) : 0, x = x0;
+    for (int t = 0; t < T_N; t++) {
+        R_TAB[t] = (rect){ 0, 0, 0, 0 };
+        if (!tab_has(t)) continue;
+        int on = t == tab;
+        text(c, &F_MED, TAB_NAME[t], x, y + S(5), S(19), on ? C_BLUE : C_GREY, 0, 0);
+        if (on) fill(c, (int)x, y + h - S(2), (int)(x + tw[t]), y + h + S(1), C_BLUE, 1.0f);
+        R_TAB[t] = (rect){ (int)x - S(8), y - S(4), (int)(x + tw[t]) + S(8), y + h + S(6) };
+        x += tw[t] + gap;
+    }
+    fill(c, S(20), y + h + S(8), c->w - S(20), y + h + S(9), C_LINE, 1.0f);
 }
 static void bar(canvas *c, int x, int y, int v, int sel) {      /* 10 segments, the theme's progress look */
     for (int k = 0; k < 10; k++) fill(c, x + k * S(15), y, x + k * S(15) + S(11), y + S(20), k < (v + 5) / 10 ? (sel ? C_ONSEL : C_CYAN) : (sel ? 0xc9921f : C_LINE), 1.0f);
@@ -939,8 +971,9 @@ static void dialog(canvas *c, const char *title, const char *body, const char *n
 static void draw_bottom(void) {
     canvas *c = &CV[1];
     dots(c, 0, 0, c->w, c->h, C_BG, C_DOT);
-    int gx0 = S(20), gx1 = c->w - S(20), gy0 = S(58), gy1 = S(404), bw = S(3) < 2 ? 2 : S(3);
-    int s = scr == SC_OVERWRITE ? SC_SAVE : (scr == SC_QUIT || scr == SC_RESTART || scr == SC_QUIT_NOSAVE) ? SC_MAIN : scr;
+    int s = scr == SC_OVERWRITE ? ow_back : (scr == SC_QUIT || scr == SC_RESTART || scr == SC_QUIT_NOSAVE) ? SC_MAIN : scr;
+    int tabbed = tab_of(s) >= 0 && s != SC_MIC;   /* (a tab's page: the header and the tab bar over it) */
+    int gx0 = S(20), gx1 = c->w - S(20), gy0 = tabbed ? S(98) : S(58), gy1 = S(404), bw = S(3) < 2 ? 2 : S(3);
     if (scr == SC_BUSY) {
         draw_header(c, "Please wait", "", 0);
         int w = S(420), h = S(150), x0 = (c->w - w) / 2, y0 = S(150);
@@ -950,35 +983,42 @@ static void draw_bottom(void) {
         return;
     }
     if (s == SC_MAIN) {
-        char sub[120]; snprintf(sub, sizeof sub, "%s", gtitle);
-        draw_header(c, "Paused", sub, 0);
-        int rh = S(54), gap = S(12), ty1 = gy1 - rh - S(10), tw = (gx1 - gx0 - 2 * gap) / 3, th = (ty1 - gy0 - gap) / 2;
-        int nb = newest_slot();
-        for (int i = 0; i < 6; i++) {
-            int x = gx0 + (i % 3) * (tw + gap), y = gy0 + (i / 3) * (th + gap), sel = i == sel_main, red = i == 5;
-            R_TILE[i] = (rect){ x, y, x + tw, y + th };
+        gm_header(c, T_GAME);
+        /* Resume, wide; under it Save, Load, Restart, Quit (Quit in the danger's colours) */
+        int nb = newest_slot(), gap = S(12), rh = S(64), ty0 = gy0 + rh + gap, tw = (gx1 - gx0 - 3 * gap) / 4, th = gy1 - ty0;
+        for (int i = 0; i < 5; i++) {
+            int x, y, w, h;
+            if (i == 0) { x = gx0; y = gy0; w = gx1 - gx0; h = rh; }
+            else { x = gx0 + (i - 1) * (tw + gap); y = ty0; w = tw; h = th; }
+            int sel = i == sel_main, red = i == 4;
+            R_TILE[i] = (rect){ x, y, x + w, y + h };
             uint32_t bd = sel ? (red ? C_REDL : C_LIGHT) : (red ? C_REDDIM : C_BORDER), bg = sel ? (red ? C_RED : C_BLUE) : C_PANEL;
             uint32_t fg = sel ? (red ? 0xffffff : C_ONSEL) : (red ? C_REDL : C_LIGHT), sub2 = sel ? (red ? 0xffd6dc : C_ONSELSUB) : (red ? 0xc98a92 : C_GREY);
-            box(c, x, y, x + tw, y + th, S(14), bw, bd, bg);
-            int k = S(4) < 2 ? 2 : S(4), cy = y + (th - S(108)) / 2;   /* icon, name and hint, centred in the tile */
-            bitmap(c, tile_icon[i], 12, x + (tw - 12 * k) / 2, cy, k, fg);
-            mq_pick = sel; text(c, &F_MED, tile_label[i], x + tw / 2.0f, cy + S(60), S(20), fg, tw - S(16), 1); mq_pick = 0;
-            char h[64] = "";
+            box(c, x, y, x + w, y + h, S(14), bw, bd, bg);
+            int k = S(4) < 2 ? 2 : S(4);
+            char hnt[64] = "";
             switch (i) {
-            case 0: snprintf(h, sizeof h, "or press F / L3"); break;
-            case 1: snprintf(h, sizeof h, "%d slots", NSLOT); break;
-            case 2: if (nb >= 0) snprintf(h, sizeof h, "last: slot %d", nb + 1); else snprintf(h, sizeof h, "no saves yet"); break;
-            case 3: snprintf(h, sizeof h, H.opt_count && H.opt_count(H.ctx) ? "volume, shader, effects" : "volume, brightness"); break;
-            case 4: snprintf(h, sizeof h, "from the title screen"); break;
-            case 5: snprintf(h, sizeof h, H.resume_on ? "keeps your spot" : "back to the menu"); break;
+            case 0: snprintf(hnt, sizeof hnt, "Back to the game"); break;
+            case 1: snprintf(hnt, sizeof hnt, "%d slots", NSLOT); break;
+            case 2: if (nb >= 0) snprintf(hnt, sizeof hnt, "last: slot %d", nb + 1); else snprintf(hnt, sizeof hnt, "no saves yet"); break;
+            case 3: snprintf(hnt, sizeof hnt, "from the start"); break;
+            case 4: snprintf(hnt, sizeof hnt, "asks first"); break;
             }
-            text(c, &F_REG, h, x + tw / 2.0f, cy + S(92), S(14), sub2, tw - S(16), 1);
+            if (i == 0) {
+                bitmap(c, tile_icon[0], 12, x + S(22), y + (h - 12 * k) / 2, k, fg);
+                text(c, &F_MED, tile_label[0], x + S(22) + 12 * k + S(18), y + S(10), S(22), fg, w - S(120), 0);
+                text(c, &F_REG, hnt, x + S(22) + 12 * k + S(18), y + S(38), S(14), sub2, w - S(120), 0);
+                continue;
+            }
+            int cy = y + (h - S(108)) / 2;
+            bitmap(c, tile_icon[i], 12, x + (w - 12 * k) / 2, cy, k, fg);
+            mq_pick = sel; text(c, &F_MED, tile_label[i], x + w / 2.0f, cy + S(60), S(20), fg, w - S(16), 1); mq_pick = 0;
+            text(c, &F_REG, hnt, x + w / 2.0f, cy + S(92), S(14), sub2, w - S(16), 1);
         }
-        R_MBRI = (rect){ gx0, gy1 - rh, gx1, gy1 };
-        level_row(c, gx0, gy1 - rh, gx1, rh, sel_main == MAIN_BRI, IC_SUN, "Brightness", bri, &R_MBRI_BAR);
     } else if (s == SC_SAVE || s == SC_LOAD) {
         char sub[48]; snprintf(sub, sizeof sub, "Slot %d of %d", sel_slot + 1, NSLOT);
-        draw_header(c, s == SC_SAVE ? "Save" : "Load", sub, 1);
+        if (s == SC_LOAD) gm_header(c, T_STATES);   /* (Load is the States tab: A loads, X saves there) */
+        else draw_header(c, "Save", sub, 1);
         int gap = S(10), cw = (gx1 - gx0 - 3 * gap) / 4, ch = (gy1 - gy0 - gap) / 2, nb = newest_slot();
         for (int n = 0; n < NSLOT; n++) {
             slot *sl = &SL[n];
@@ -1001,7 +1041,7 @@ static void draw_bottom(void) {
             text(c, &F_REG, w, x + cw / 2.0f, ty0 + tth + S(7), S(13), dim ? C_DIM : sel ? C_ONSEL : C_BODY, cw - S(12), 1);
         }
     } else if (s == SC_SET) {
-        draw_header(c, "Quick settings", "changes apply at once", 1);
+        gm_header(c, T_SET);
         int y = gy0, rh = nrows > 6 ? S(38) : nrows > 3 ? S(48) : S(54), gap = nrows > 6 ? S(5) : nrows > 3 ? S(6) : S(10);
         /* more rows than fit (the AYN Thor's handheld rows): a window of SET_VIS round the selected one */
         if (sel_set < top_set) top_set = sel_set;
@@ -1066,7 +1106,7 @@ static void draw_bottom(void) {
         int n = H.cheat_count(H.ctx), on = 0;
         for (int i = 0; i < n; i++) on += H.cheat_get(H.ctx, i) != 0;
         char sub[48]; if (n) snprintf(sub, sizeof sub, "%d of %d on", on, n); else sub[0] = 0;
-        draw_header(c, "Cheats", sub, 1);
+        gm_header(c, T_CHEATS); (void)sub;
         if (!n) {
             const char *l[] = { "No cheats for this game yet.", "",
                 "In RetroArch: Online Updater > Update Cheats", "(BananaDS finds the game's file there),",
@@ -1098,7 +1138,7 @@ static void draw_bottom(void) {
                 int t0 = ty0 + (int)((long long)(ty1 - ty0 - th) * top_cheat / (n - vis));
                 fill(c, gx1 + S(6), t0, gx1 + S(10), t0 + th, C_GREY, 1.0f);
             }
-            text(c, &F_REG, "Up / down to pick, L / R a page; some games need a restart for a code to work", gx0 + S(4), y + S(4), S(15), C_GREY, gx1 - gx0, 0);
+            text(c, &F_REG, "Up / down to pick, left / right a page; some games need a restart for a code to work", gx0 + S(4), y + S(4), S(15), C_GREY, gx1 - gx0, 0);
         }
     }
     else if (s == SC_KEYS) {
@@ -1158,13 +1198,13 @@ static void draw_bottom(void) {
     }
     /* footer */
     int fy = c->h - S(56);
-    const char *bl = s == SC_MAIN ? "Resume" : "Back", *al = "Select", *mid = "";
+    const char *bl = tabbed ? "Resume" : "Back", *al = "Select", *mid = "";
     if (s == SC_SAVE) al = "Save"; else if (s == SC_LOAD) al = "Load";
     else if (s == SC_SET) al = rows[sel_set] == ROW_MIC || rows[sel_set] == ROW_CHEAT ? "Open" : "OK";
     else if (s == SC_CHEAT) al = H.cheat_count(H.ctx) ? (H.cheat_get(H.ctx, sel_cheat) ? "Turn off" : "Turn on") : "Back";
     else if (s == SC_MIC) al = "Blow for 3 s";
     else if (s == SC_KEYS) al = "OK";
-    if (s == SC_MAIN) mid = "D-pad or tap";
+    if (tabbed) mid = "L / R: tabs";
     /* the translator, where the menu's language shows (the file's translated-by: "简体中文 · Majirefy") */
     char credit[160];
     if (s == SC_SET && lang_active() && *lang_by()) {
@@ -1172,8 +1212,9 @@ static void draw_bottom(void) {
     }
     R_FOOT_L = pill(c, S(20), fy, 0, "B", bl, C_LIGHT, C_LIGHT, C_DARK);
     R_FOOT_R = pill(c, c->w - S(20), fy, 1, "A", al, C_CYAN, C_CYAN, C_DARK);
-    R_UNDO = R_KEYS = (rect){ 0, 0, 0, 0 };
-    if (s == SC_LOAD && undo_ok) R_UNDO = pill(c, R_FOOT_R.x0 - S(12), fy, 1, "Y", "Undo last load", C_GREY, C_LIGHT, C_PILLBG);
+    R_UNDO = R_KEYS = R_SAVEHERE = (rect){ 0, 0, 0, 0 };
+    if (s == SC_LOAD) R_SAVEHERE = pill(c, R_FOOT_R.x0 - S(12), fy, 1, "X", "Save here", C_GREY, C_LIGHT, C_PILLBG);
+    if (s == SC_LOAD && undo_ok) R_UNDO = pill(c, R_SAVEHERE.x0 - S(12), fy, 1, "Y", "Undo", C_GREY, C_LIGHT, C_PILLBG);
     else {
         int keys = s == SC_MAIN && H.hotkey;
         if (keys) R_KEYS = pill(c, R_FOOT_R.x0 - S(12), fy, 1, "X", "Hotkeys", C_GREY, C_LIGHT, C_PILLBG);
@@ -1185,8 +1226,8 @@ static void draw_bottom(void) {
         char b[160]; snprintf(b, sizeof b, "The save from %s will be replaced by this one.", w);
         dialog(c, t, b, "Cancel", "Replace", 0);
     } else if (scr == SC_QUIT && H.resume_on && H.quit_nosave)   /* saving the spot first; quitting without it, under it */
-        dialog3(c, "Quit to the menu?", "Your spot is saved. Next time the game picks up right here.", "Keep playing",
-                "Save and quit", 0, "Quit without saving");
+        dialog3(c, "Quit the game?", "Save your spot to pick up right here next time, or quit without it.", "Keep playing",
+                "Save your spot and quit", 0, "Quit without saving");
     else if (scr == SC_QUIT)
         dialog(c, "Quit to the menu?", H.resume_on ? "Your spot is saved. Next time the game picks up right here."
                                                    : "Anything since your last save will be lost.", "Keep playing", "Quit", 1);
@@ -1246,18 +1287,15 @@ static void activate(void) {
         case 1: case 2: {
             scan_slots(1);
             int nb = newest_slot();
-            scr = sel_main == 1 ? SC_SAVE : SC_LOAD;
+            scr = sel_main == 1 ? SC_SAVE : SC_LOAD;   /* (Load: the States tab) */
             sel_slot = last_slot >= 0 ? last_slot : nb >= 0 ? nb : 0;
             play(SND_SELECT); dirty_top = dirty_bot = 1; break;
         }
-        case 3: scr = SC_SET; sel_set = 0; vol = volume_get(); if (vol < 0) vol = 50; bri = brightness_get();
-                play(SND_SELECT); dirty_top = dirty_bot = 1; break;
-        case 4: scr = SC_RESTART; play(SND_SELECT); dirty_bot = 1; break;
-        case 5: scr = SC_QUIT; play(SND_SELECT); dirty_bot = 1; break;
-        case MAIN_BRI: play(SND_SELECT); break;   /* (left / right change it) */
+        case 3: scr = SC_RESTART; play(SND_SELECT); dirty_bot = 1; break;
+        case 4: scr = SC_QUIT; play(SND_SELECT); dirty_bot = 1; break;
         }
         break;
-    case SC_SAVE: if (SL[sel_slot].used) { scr = SC_OVERWRITE; play(SND_SELECT); dirty_bot = 1; } else do_save(sel_slot); break;
+    case SC_SAVE: if (SL[sel_slot].used) { ow_back = SC_SAVE; scr = SC_OVERWRITE; play(SND_SELECT); dirty_bot = 1; } else do_save(sel_slot); break;
     case SC_OVERWRITE: do_save(sel_slot); break;
     case SC_LOAD: if (SL[sel_slot].used) do_load(sel_slot); else play(SND_BACK); break;
     case SC_SET:
@@ -1291,6 +1329,26 @@ static void activate(void) {
     case SC_KEYS: play(SND_BACK); scr = SC_MAIN; dirty_bot = 1; break;
     }
 }
+static void tab_to(int t) {
+    switch (t) {
+    case T_GAME: scr = SC_MAIN; sel_main = 0; break;
+    case T_STATES: { scan_slots(1); int nb = newest_slot(); scr = SC_LOAD; sel_slot = last_slot >= 0 ? last_slot : nb >= 0 ? nb : 0; break; }
+    case T_CHEATS: scr = SC_CHEAT; sel_cheat = top_cheat = 0; break;
+    case T_SET: scr = SC_SET; sel_set = 0; vol = volume_get(); if (vol < 0) vol = 50; bri = brightness_get(); break;
+    }
+    play(SND_MOVE); dirty_top = dirty_bot = 1;
+}
+static void tab_step(int d) {                    /* L / R: the tab before or after, round the bar */
+    int t = tab_of(scr);
+    if (t < 0 || scr == SC_MIC) return;
+    do t = (t + d + T_N) % T_N; while (!tab_has(t));
+    tab_to(t);
+}
+static void save_here(void) {                    /* X on the States tab: this slot saved (asked first over a save) */
+    if (scr != SC_LOAD) return;
+    if (SL[sel_slot].used) { ow_back = SC_LOAD; scr = SC_OVERWRITE; play(SND_SELECT); dirty_bot = 1; }
+    else do_save(sel_slot);
+}
 static void keys_open(void) { if (!H.hotkey) return; make_keys(); scr = SC_KEYS; play(SND_SELECT); dirty_bot = 1; }
 static void quit_nosave_ask(void) {             /* X on the quit question: Quit without saving, asked again */
     if (scr != SC_QUIT || !H.resume_on || !H.quit_nosave) return;
@@ -1300,10 +1358,11 @@ static void back(void) {
     play(SND_BACK);
     switch (scr) {
     case SC_MAIN: close_menu(); break;
-    case SC_OVERWRITE: scr = SC_SAVE; dirty_bot = 1; break;
+    case SC_OVERWRITE: scr = ow_back; dirty_bot = 1; break;
     case SC_QUIT: case SC_RESTART: scr = SC_MAIN; dirty_bot = 1; break;
     case SC_QUIT_NOSAVE: scr = SC_QUIT; dirty_bot = 1; break;
-    case SC_MIC: case SC_CHEAT: scr = SC_SET; dirty_bot = 1; break;
+    case SC_MIC: scr = SC_SET; dirty_bot = 1; break;
+    case SC_LOAD: case SC_SET: case SC_CHEAT: close_menu(); break;   /* (a tab: B is Resume, as on the Game tab) */
     default: scr = SC_MAIN; dirty_top = dirty_bot = 1; break;
     }
 }
@@ -1321,18 +1380,15 @@ static void adjust(int d) {                     /* left/right on a Quick setting
         if (n > 1) { int v = (H.opt_get(H.ctx, i) + d + n) % n; H.opt_set(H.ctx, i, v); play(SND_MOVE); dirty_bot = 1; }
     }
 }
-static void adjust_main_bri(int d) { if (bri_set(bri + d * 5)) { play(SND_MOVE); dirty_bot = 1; } }
 static void nav(int dx, int dy) {
     int moved = 0;
     if (scr == SC_MAIN) {
-        if (sel_main == MAIN_BRI) {               /* the Brightness row: left / right change it, up is the tiles */
-            if (dx) { adjust_main_bri(dx); return; }
-            if (dy < 0) { sel_main = 3 + main_col; moved = 1; }
-        } else {
-            int c = sel_main % 3, r = sel_main / 3;
-            if (dx) { int n = c + dx; if (n >= 0 && n < 3) { c = n; moved = 1; } }
-            if (dy) { int n = r + dy; if (n >= 0 && n < 2) { r = n; moved = 1; } else if (n == 2) { main_col = c; sel_main = MAIN_BRI; moved = 1; } }
-            if (sel_main != MAIN_BRI) sel_main = r * 3 + c;
+        /* Resume over the four tiles: down to the tiles (the column kept), up back to Resume */
+        static int col = 1;
+        if (sel_main == 0) { if (dy > 0) { sel_main = col; moved = 1; } }
+        else {
+            if (dy < 0) { col = sel_main; sel_main = 0; moved = 1; }
+            if (dx) { int n = sel_main + dx; if (n >= 1 && n <= 4) { sel_main = n; moved = 1; } }
         }
     } else if (scr == SC_SAVE || scr == SC_LOAD) {
         int c = sel_slot % 4, r = sel_slot / 4;
@@ -1358,16 +1414,17 @@ static void tap(int px, int py) {               /* a touch-down on the bottom pa
     }
     if (scr == SC_BUSY) return;
     if (in_rect(R_HEAD_B, px, py) || in_rect(R_FOOT_L, px, py)) { back(); return; }
+    if (tab_of(scr) >= 0 && scr != SC_MIC) {       /* the tab bar */
+        if (in_rect(R_TAB_L, px, py)) { tab_step(-1); return; }
+        if (in_rect(R_TAB_R, px, py)) { tab_step(1); return; }
+        for (int t = 0; t < T_N; t++) if (in_rect(R_TAB[t], px, py)) { if (t != tab_of(scr)) tab_to(t); return; }
+    }
+    if (scr == SC_LOAD && in_rect(R_SAVEHERE, px, py)) { save_here(); return; }
     if (in_rect(R_FOOT_R, px, py)) { activate(); return; }
     if (scr == SC_LOAD && undo_ok && in_rect(R_UNDO, px, py)) { do_load(-1); return; }
     if (scr == SC_MAIN) {
-        for (int i = 0; i < 6; i++) if (in_rect(R_TILE[i], px, py)) { sel_main = i; dirty_bot = 1; activate(); return; }
+        for (int i = 0; i < 5; i++) if (in_rect(R_TILE[i], px, py)) { sel_main = i; dirty_bot = 1; activate(); return; }
         if (in_rect(R_KEYS, px, py)) { keys_open(); return; }
-        if (in_rect(R_MBRI, px, py)) {
-            if (sel_main != MAIN_BRI) { if (sel_main >= 3) main_col = sel_main - 3; sel_main = MAIN_BRI; }
-            if (in_rect(R_MBRI_BAR, px, py)) bri_set(bar_value(R_MBRI_BAR, px, &CV[1]));
-            play(SND_MOVE); dirty_bot = 1; return;
-        }
     }
     else if (scr == SC_SAVE || scr == SC_LOAD) {
         for (int n = 0; n < NSLOT; n++) if (in_rect(R_SLOT[n], px, py)) {
@@ -1412,9 +1469,8 @@ static void handle(const bmenu_ev *e) {
     else if (b == BM_X && scr == SC_MAIN) keys_open();
     else if (b == BM_UP) dir_press(0, -1); else if (b == BM_DOWN) dir_press(0, 1);
     else if (b == BM_LEFT) dir_press(-1, 0); else if (b == BM_RIGHT) dir_press(1, 0);
-    else if (b == BM_L && scr == SC_SET) adjust(-1); else if (b == BM_R && scr == SC_SET) adjust(1);
-    else if (b == BM_L && scr == SC_MAIN) adjust_main_bri(-1); else if (b == BM_R && scr == SC_MAIN) adjust_main_bri(1);
-    else if (b == BM_L && scr == SC_CHEAT) nav(-1, 0); else if (b == BM_R && scr == SC_CHEAT) nav(1, 0);
+    else if (b == BM_X && scr == SC_LOAD) save_here();
+    else if (b == BM_L) tab_step(-1); else if (b == BM_R) tab_step(1);   /* the tabs, on every tab's page */
 }
 
 void bmenu_init(const bmenu_host *h) { H = *h; }
@@ -1426,14 +1482,15 @@ int bmenu_run(int start) {
     mlog("[menu] open\n");
     boost(800);
     open_ = 1; scr = SC_MAIN; sel_main = 0; held_dir = 0;
-    bri_changed = 0; make_rows(); main_col = 0;
+    bri_changed = 0; make_rows();
     bri = brightness_get();         /* the main page's Brightness row */
     scan_slots(0);
     load_recent();
     grab_background();
     dirty_top = dirty_bot = 1;
     play(SND_SELECT);
-    if (start) { sel_main = start == 1 ? 1 : start == 2 ? 2 : start == 3 ? 3 : 5; activate(); }
+    if (start == 3) tab_to(T_SET);
+    else if (start) { sel_main = start == 1 ? 1 : start == 2 ? 2 : 4; activate(); }
     long long clock_t0 = now_ms();
     { bmenu_ev e; while (H.poll(H.ctx, &e)) {} }   /* the press that opened it */
     while (open_) {
