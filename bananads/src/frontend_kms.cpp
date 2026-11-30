@@ -98,6 +98,7 @@ static std::atomic<bool> g_quit{false};
 static std::atomic<bool> g_save{false};  // SIGUSR1: the quit writes the resume state, resume.on_quit or not
 static std::atomic<bool> g_nosave{false};  // the menu's Quit without saving: no resume state (SIGUSR1's still is)
 static std::atomic<int> g_ff{0};  // fast-forward: 0 off, else the speed (99: as fast as it goes)
+static std::atomic<bool> g_cheats_reload{false};  // SIGUSR2: the game's cheats read again (BananaOS' Cheats page wrote them)
 static int g_wake = -1;  // eventfd: a signal or a new frame wakes the presenter
 
 static void wake() {
@@ -109,6 +110,10 @@ static void wake() {
 }
 static void on_signal(int) {
     g_quit = true;
+    wake();
+}
+static void on_cheats(int) {
+    g_cheats_reload = true;
     wake();
 }
 static void on_save_quit(int) {
@@ -2149,12 +2154,12 @@ int run_kms(Emu& emu, const Config& cfg) {
     // the cheats (the card's .mch, else RetroArch's .cht for the game: a scan of the ~4200 files of the collection and
     // a parse) read on a thread of their own while the panels open: ~50 ms on the game's way to its first picture
     // otherwise. Taken (joined) where the menu gets them, before the emulator's thread starts.
-    std::thread cheats_load([&emu, &cfg] {
-        const char* data = getenv("BANANADS_DATA");
-        g_cheats.load(emu.game(), cfg.str("cheats.dir", std::string(data && *data ? data : "/data/bananads") + "/cheats"),
-                      {cfg.str("cheats.retroarch_dir", "/data/retroarch/retroarch/cheats/Nintendo - Nintendo DS"),
-                       cfg.str("cheats.system_dir", "/usr/share/libretro/cheats/Nintendo - Nintendo DS")});
-    });
+    const char* data_env = getenv("BANANADS_DATA");
+    const std::string cheats_dir = cfg.str("cheats.dir", std::string(data_env && *data_env ? data_env : "/data/bananads") + "/cheats");
+    const std::vector<std::string> cheats_cht = {
+        cfg.str("cheats.retroarch_dir", "/data/retroarch/retroarch/cheats/Nintendo - Nintendo DS"),
+        cfg.str("cheats.system_dir", "/usr/share/libretro/cheats/Nintendo - Nintendo DS")};
+    std::thread cheats_load([&emu, &cheats_dir, &cheats_cht] { g_cheats.load(emu.game(), cheats_dir, cheats_cht); });
     struct CheatsJoin {
         std::thread& t;
         ~CheatsJoin() { if (t.joinable()) t.join(); }  // (every return before the menu's: never a running thread left)
@@ -2167,6 +2172,10 @@ int run_kms(Emu& emu, const Config& cfg) {
     for (int s : {SIGTERM, SIGINT, SIGHUP}) sigaction(s, &sa, nullptr);
     sa.sa_handler = on_save_quit;
     sigaction(SIGUSR1, &sa, nullptr);
+    // SIGUSR2: BananaOS' Cheats page changed the game's .mch while it runs (banana-cheats sends it only to a BananaDS
+    // that handles it): read again on the emulator's thread between two frames
+    sa.sa_handler = on_cheats;
+    sigaction(SIGUSR2, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
 
     Display dp;
@@ -2530,6 +2539,14 @@ int run_kms(Emu& emu, const Config& cfg) {
                     else snprintf(l2, sizeof l2, "Slot %d couldn't be read", s);
                     bmenu_popup("Couldn't load", l2, 2500);
                 }
+            }
+            if (g_cheats_reload.exchange(false)) {
+                Cheats fresh;
+                fresh.load(emu.game(), cheats_dir, cheats_cht);
+                g_cheats = fresh;
+                emu.set_cheats(g_cheats.list());
+                Log(LogLevel::Info, "[cheats] read again (SIGUSR2): %d codes, %d on, from %s\n", g_cheats.count(),
+                    g_cheats.enabled(), g_cheats.source().c_str());
             }
             if (const int f = g_ff.load(std::memory_order_relaxed); f != ff) {
                 ff = f;
