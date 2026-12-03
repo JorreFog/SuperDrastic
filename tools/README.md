@@ -15,4 +15,5 @@ Test and measurement tools, run on the device unless noted.
 | `gen-color-shaders.py` | Writes `ds-crisp-color` and `ds-grid-color` from `ds-crisp` and `ds-grid` (on a PC) |
 | `resume-keep-test.c` | Host test: a quit-save leaves the previous resume file until the new one replaces it (`clang -O2 -o /tmp/resume-keep-test tools/resume-keep-test.c src/resume.c -ldl -lpthread`) |
 | `menu-sounds-test.c` | Host test (BananaOS issue #229): the in-game menu plays no clicks while Settings > Menu sounds is off (`cc -O1 -Isrc -Isrc/third_party/stb -o /tmp/menu-sounds-test tools/menu-sounds-test.c src/menu.c src/lang.c -ldl -lpthread -lm`) |
+| `menu-cjk-test.c` | Host test (BananaOS issue #349): a Korean/Japanese/Chinese game name has a glyph for every character in the in-game menu with no language picked, and a Latin name leaves the 7 MB CJK font unread (`cc -O1 -Isrc -Isrc/third_party/stb -o /tmp/menu-cjk-test tools/menu-cjk-test.c src/lang.c -ldl -lpthread -lm && BANANA_RNDS_FONTS=<BananaLinux>/ui/assets/rnds/fonts /tmp/menu-cjk-test`) |
 | `dev/` | The scripts used while bringing SuperDrastic up on the RG DS under ROCKNIX (they assume its paths) |
