@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -173,21 +175,34 @@ static font F_MED, F_REG;
 /* A translation's characters that Pixelify lacks (Chinese) come from Fusion Pixel 12px, a pixel font: drawn at a whole
  * multiple of its 12 px in the panel's pixels, at whole-pixel positions, so it stays sharp (lang.h) */
 static font F_CJK;
+/* a font file mapped, not copied: only the pages its glyphs are drawn from are read, and the kernel may drop them again
+ * (the CJK font is 7 MB; a game's name needs a few kB of it) */
 static int font_load(font *F, const char *const *paths, int n) {
     for (int i = 0; i < n && !F->ok; i++) {
         if (!paths[i]) continue;
-        FILE *f = fopen(paths[i], "rb"); if (!f) continue;
-        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        unsigned char *d = sz > 0 ? malloc((size_t)sz) : 0;
-        if (d && fread(d, 1, (size_t)sz, f) == (size_t)sz && stbtt_InitFont(&F->f, d, stbtt_GetFontOffsetForIndex(d, 0))) {
-            int a, de, lg; stbtt_GetFontVMetrics(&F->f, &a, &de, &lg);
-            F->data = d; F->ok = 1; F->asc = (float)a / (a - de);
-            mlog("[menu] font %s\n", paths[i]);
-        } else free(d);
-        fclose(f);
+        int fd = open(paths[i], O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            void *m = mmap(0, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+            unsigned char *d = m == MAP_FAILED ? 0 : m;
+            if (d && stbtt_InitFont(&F->f, d, stbtt_GetFontOffsetForIndex(d, 0))) {
+                int a, de, lg; stbtt_GetFontVMetrics(&F->f, &a, &de, &lg);
+                F->data = d; F->ok = 1; F->asc = (float)a / (a - de);
+                mlog("[menu] font %s\n", paths[i]);
+            } else if (d) munmap(d, (size_t)st.st_size);
+        }
+        close(fd);
     }
     return F->ok;
 }
+/* the CJK pixel font, read once: up front for a translation that needs it, else the first time a character the menu
+ * font lacks is drawn (a game's name in Korean, Japanese or Chinese with BananaOS in English, BananaLinux #349) */
+static pthread_once_t cjk_once = PTHREAD_ONCE_INIT;
+static void cjk_load(void) {
+    const char *const cjk[] = { getenv("BANANADS_MENU_FONT_CJK"), "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf" };
+    if (!font_load(&F_CJK, cjk, 2)) mlog("[menu] no CJK font\n");
+}
+static int cjk_ready(void) { pthread_once(&cjk_once, cjk_load); return F_CJK.ok; }
 static int utf8_next(const char **s) {
     const unsigned char *p = (const unsigned char *)*s;
     int cp = *p++, extra = 0;
@@ -198,7 +213,7 @@ static int utf8_next(const char **s) {
 }
 /* the font a character is drawn from, and its scale: F's, or the pixel font's at k x 12 px for one F lacks */
 static font *glyph_font(font *F, int cp, float px, float *sc) {
-    if (F_CJK.ok && cp >= 0x80 && !stbtt_FindGlyphIndex(&F->f, cp) && stbtt_FindGlyphIndex(&F_CJK.f, cp)) {
+    if (cp >= 0x80 && !stbtt_FindGlyphIndex(&F->f, cp) && cjk_ready() && stbtt_FindGlyphIndex(&F_CJK.f, cp)) {
         int k = (int)lroundf(px / 12.0f); if (k < 1) k = 1;
         *sc = stbtt_ScaleForMappingEmToPixels(&F_CJK.f, 12.0f * k);
         return &F_CJK;
@@ -560,9 +575,7 @@ static int fonts_ready(void) {   /* the menu's and the pop-ups' fonts, loaded on
     if (!lang_done) {   /* the language (BananaLinux's settings.conf), and the pixel font for its characters */
         lang_done = 1;
         if (lang_init("bananads")) {
-            const char *const cjk[] = { getenv("BANANADS_MENU_FONT_CJK"),
-                "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf" };
-            font_load(&F_CJK, cjk, 2);
+            cjk_ready();
             mlog("[menu] language %s, translated by %s\n", lang_name(), lang_by());
         }
     }

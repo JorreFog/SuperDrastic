@@ -327,6 +327,14 @@ target_link_libraries(bananads-menu-sounds-test PRIVATE pthread m)
 add_test(NAME menu-sounds COMMAND bananads-menu-sounds-test)
 set_tests_properties(menu-sounds PROPERTIES SKIP_RETURN_CODE 77)
 
+# The in-game menu draws a Korean (or Chinese, Japanese) game name from the CJK pixel font with no language picked
+# (tests/menu_cjk_test.c, BananaLinux #349). Fonts: $BANANA_RNDS_FONTS (BananaLinux's ui/assets/rnds/fonts); 77 without.
+add_executable(bananads-menu-cjk-test tests/menu_cjk_test.c src/lang.c)
+target_include_directories(bananads-menu-cjk-test PRIVATE src)
+target_link_libraries(bananads-menu-cjk-test PRIVATE pthread m)
+add_test(NAME menu-cjk COMMAND bananads-menu-cjk-test)
+set_tests_properties(menu-cjk PROPERTIES SKIP_RETURN_CODE 77)
+
 # BananaJIT's encoder against LLVM's assembler (runs on any host: it only encodes).
 add_executable(bananads-jit-encodings tests/jit_encodings.cpp)
 target_include_directories(bananads-jit-encodings PRIVATE jit)
