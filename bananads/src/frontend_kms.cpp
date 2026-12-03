@@ -1789,9 +1789,12 @@ static void set_kv(const std::string& path, const std::string& key, const std::s
     if (!done) out += key + sep + value + "\n";
     std::ofstream(path) << out;
 }
+// (None: the panel's own scaler stretches the frame, and its filter is bilinear/bicubic, fixed in the kernel: soft
+// even where the scale is a whole number (4x on the RG DS Plus), so it is named as BananaOS's Settings name it
+// (BananaLinux #315); Integer is the sharp one)
 static const char* shader_label(const std::string& n) {
     static const std::pair<const char*, const char*> names[] = {
-        {"none", "None"}, {"ds-crisp", "Crisp"}, {"ds-crisp-color", "Crisp + DS colours"}, {"ds-grid", "LCD grid"},
+        {"none", "None (smooth)"}, {"ds-crisp", "Crisp"}, {"ds-crisp-color", "Crisp + DS colours"}, {"ds-grid", "LCD grid"},
         {"ds-grid-color", "LCD grid + colours"}, {"ds-grid-2x", "LCD grid 2x"}, {"ds-fsr", "FSR"}, {"lcd1x-nds", "LCD (DS colours)"},
         {"lcd1x", "LCD 1x"}, {"lcd3x", "LCD 3x"}, {"zfast-lcd", "Fast LCD"}, {"nds-color", "DS colours"}, {"retro-v2", "Retro"},
         {"bevel", "Bevel"}, {"sharp-bilinear", "Sharp bilinear"}, {"sharp-bilinear-scanlines", "Sharp + scanlines"},
