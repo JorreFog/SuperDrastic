@@ -61,6 +61,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
+#include "touchroute.h"
 
 #ifndef DSFLIP_VERSION
 #define DSFLIP_VERSION "dev"            /* build.sh passes the repo's VERSION file */
@@ -136,9 +137,11 @@ static int logical_w = 512, logical_h = 192;
 static stex *pending_route[2];          /* routes recorded by RenderCopy during this frame */
 static SDL_Rect route_dst[2]; static int touch_rect_ok;   /* touch only while a DS screen is on the bottom panel */
 /* F + SELECT (menu.c): the DS's two screens on the other panels. The game's frame routes swap at the present, and touch
- * follows the DS's bottom screen: the top panel's touchscreen (the RG DS has one; the Plus none) drives the stylus,
- * the bottom panel's (now the DS's top screen) reaches nothing. DraStic's menu and the in-game menu stay as they are. */
+ * follows the DS's bottom screen: the top panel's touchscreen (the RG DS has one) drives the stylus, the bottom panel's
+ * (now the DS's top screen) reaches nothing. With no top touchscreen (the Plus) the bottom panel's stays the stylus
+ * (touchroute.h, BananaLinux #324). DraStic's menu and the in-game menu stay as they are. */
 volatile int dsflip_swap;
+static volatile int top_touch;                             /* the top panel has a touchscreen (found at the start) */
 static int menu_touch;                                     /* DraStic's menu is on the bottom panel (no touch: see touch_emit) */
 static int vp_x, vp_y, vp_w, vp_h;                         /* where a shader draws the DS screen on the panel (0x0: all of it) */
 static int touch_outside;                                  /* the current touch began outside that rectangle: ignore it */
@@ -1155,9 +1158,10 @@ static void touch_emit_on(int panel, int down_change, int down, int x, int y, in
     if (touch_inv_y) y = ymax - y;
     if (panel == 1 && menu_touch_event(down_change, down, x, y, xmax, ymax)) return;   /* the in-game menu is up (menu.c) */
     /* the stylus is the DS's bottom screen's: the bottom panel's touch, or the top panel's while the screens are swapped
-     * (and DraStic's menu, on the bottom panel, takes none either way). A touch held across a swap is let go. */
+     * and there is one (touchroute.h; DraStic's menu, on the bottom panel, takes none either way). A touch held across
+     * a swap is let go. */
     static int was_on = -1;
-    int want = dsflip_swap && !menu_touch ? 0 : 1;
+    int want = touch_panel(dsflip_swap, menu_touch, top_touch);
     if (panel != want) {
         if (was_on == panel && !down_change) { down_change = 1; down = 0; }   /* (ends the stylus press it started) */
         else return;
@@ -1257,11 +1261,12 @@ static void *touch_thread_on(int panel) {
         char path[64];
         int tfd = (panel ? touch_find(want, path, sizeof path) : touch_find_other(want, path, sizeof path)) ? -1 : open(path, O_RDONLY | O_CLOEXEC);
         if (tfd < 0) {
-            if (!panel) { if (!missing_logged++) LOG("[dsflip] no top touchscreen: swapped screens take no touch\n"); if (missing_logged > 20) return 0; sleep(1); continue; }
+            if (!panel) { if (!missing_logged++) LOG("[dsflip] no top touchscreen: swapped screens take the bottom panel's touch\n"); if (missing_logged > 20) return 0; sleep(1); continue; }
             if (!missing_logged++) LOG("[dsflip] no touchscreen matching %s (still looking)\n", want);
             usleep(500000); continue;
         }
         missing_logged = 0;
+        if (!panel) top_touch = 1;
         int ax[6] = { 0 }, ay[6] = { 0 };
         ioctl(tfd, 0x80184540 + 0x35, ax); ioctl(tfd, 0x80184540 + 0x36, ay);   /* EVIOCGABS(ABS_MT_POSITION_X/Y) */
         int xmax = ax[2] > 0 ? ax[2] : 639, ymax = ay[2] > 0 ? ay[2] : 479;
@@ -1559,6 +1564,8 @@ __attribute__((constructor)) static void init(void) {
     if (inv) { touch_inv_x = strchr(inv, 'x') != 0; touch_inv_y = strchr(inv, 'y') != 0; }
     const char *tp = getenv("DSFLIP_TOUCH");
     touch_bottom = tp ? tp : "fe5e0000.i2c";
+    { char tp2[64]; top_touch = !touch_find_other(touch_bottom, tp2, sizeof tp2); }   /* (before a remembered swap's first frame) */
+    LOG("[dsflip] top touchscreen: %s\n", top_touch ? "yes (swapped screens: touch on the top panel)" : "none (swapped screens: touch stays on the bottom panel)");
     if (!pthread_create(&th, 0, touch_thread, 0)) pthread_setname_np(th, "dsf-touch");
     if (!pthread_create(&th, 0, touch_thread_top, 0)) pthread_setname_np(th, "dsf-touch-top");   /* (swapped screens) */
     cursor_log = getenv("DSFLIP_CURSOR_LOG") != 0;
