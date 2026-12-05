@@ -307,14 +307,14 @@ static bool label_in_language(const char* dir, const char* code, int value, int 
         setenv("BANANA_LANG_DIR", dir, 1);
         lang_init("bananads");
         static const int speeds[4] = {0, 2, 3, 99};
-        char label[64], buf[192];
+        char label[FF_MENU_LABEL_MAX], buf[2 * FF_MENU_LABEL_MAX + 4];
         ff_menu_label_tr(label, sizeof label, speeds, value, saved, lang_tr, lang_keep);
         const int len = snprintf(buf, sizeof buf, "%s\n%s\n", label, lang_tr(label));
         if (len > 0 && write(fds[1], buf, (size_t)len) < 0) {}
         _exit(0);
     }
     close(fds[1]);
-    char buf[192] = {0};
+    char buf[2 * FF_MENU_LABEL_MAX + 4] = {0};
     const ssize_t got = read(fds[0], buf, sizeof buf - 1);
     close(fds[0]);
     int st = 0;
@@ -346,6 +346,12 @@ static void test_ff_menu_language() {
     CHECK(dir != nullptr);
     if (!dir) return;
     const std::string d = dir;
+    // a row for the composed line in a language whose words run long: the line is drawn whole, not cut short
+    CHECK(write_text_file(d + "/ww.tsv", "bananads\t\tOff\tВыкл\nbananads\t\tMax\tМакс\n"
+                                         "bananads\t\tOff (%s saved)\tВыкл (сохранена скорость %s)\n"));
+    // an exact row for the English line, and no pattern
+    CHECK(write_text_file(d + "/vv.tsv",
+                          "bananads\t\tOff\tVVOFF\nbananads\t\tMax\tVVMAX\nbananads\t\tOff (Max saved)\tVVWHOLE\n"));
     // a language with the two words the row is built from and no row for the composed line: every language today
     CHECK(write_text_file(d + "/zz.tsv", "bananads\t\tOff\tZZOFF\nbananads\t\tMax\tZZMAX\n"));
     // a language that has a row for the composed line, as a pattern (one row translates every saved speed)
@@ -371,10 +377,17 @@ static void test_ff_menu_language() {
     CHECK(label_in_language(d.c_str(), "zz", 3, 99, label, sizeof label, back, sizeof back));
     CHECK(strcmp(label, "Max") == 0);
     CHECK(strcmp(back, "ZZMAX") == 0);
-    // a language with a row for the line: one piece, and the saved speed's own name is what the row fills in
+    // a language with a row for the line: one piece, and the saved speed's name in the language fills it in
     CHECK(label_in_language(d.c_str(), "yy", 0, 99, label, sizeof label, back, sizeof back));
-    CHECK(strcmp(label, "YYOFF Max YYSAVED") == 0);
+    CHECK(strcmp(label, "YYOFF YYMAX YYSAVED") == 0);  // the speed's name in the language, not the English "Max"
     CHECK(strcmp(back, label) == 0);
+    CHECK(label_in_language(d.c_str(), "yy", 0, 2, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "YYOFF 2x YYSAVED") == 0);  // a name with no translation fills the row as it is
+    CHECK(label_in_language(d.c_str(), "ww", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "Выкл (сохранена скорость Макс)") == 0);
+    CHECK(strcmp(back, label) == 0);
+    CHECK(label_in_language(d.c_str(), "vv", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "VVWHOLE") == 0);
     // the finished line is not looked up again: a row that would match it must not rewrite what the row shows
     CHECK(label_in_language(d.c_str(), "xx", 0, 99, label, sizeof label, back, sizeof back));
     CHECK(strcmp(label, "XXOFF (XXMAX)") == 0);
@@ -383,6 +396,8 @@ static void test_ff_menu_language() {
     unlink((d + "/zz.tsv").c_str());
     unlink((d + "/yy.tsv").c_str());
     unlink((d + "/xx.tsv").c_str());
+    unlink((d + "/ww.tsv").c_str());
+    unlink((d + "/vv.tsv").c_str());
     rmdir(d.c_str());
 }
 

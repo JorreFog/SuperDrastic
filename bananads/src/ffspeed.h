@@ -50,6 +50,9 @@ inline void ff_menu_label(char* buf, size_t n, const int (&speeds)[4], int value
 // up (lang_keep, so the menu's own lookup of the value name gives the finished line back as it is).
 typedef const char* (*FfTr)(const char*);
 typedef void (*FfKeep)(const char*);
+// room for the row's label in any language: a translated line runs to several times the English one's bytes
+// (Cyrillic, CJK), and a line cut short here would be cut mid-word, or mid-character
+constexpr size_t FF_MENU_LABEL_MAX = 128;
 
 // The row's label in the menu's language. A live value's name is one piece, which the menu looks up as it is. While
 // fast-forward is off the line also names the saved speed, and it is built here at runtime, so it has to be looked up
@@ -70,14 +73,23 @@ inline void ff_menu_label_tr(char* buf, size_t n, const int (&speeds)[4], int va
     }
     char whole[64], name[16];
     ff_menu_label(whole, sizeof whole, speeds, value, saved_speed);
+    ff_menu_name(name, sizeof name, speeds, ff_menu_value(speeds, saved_speed));
+    const char* sp = tr(name);
     const char* t = tr(whole);
     if (t && strcmp(t, whole) != 0) {  // (lang_tr hands back a copy of the text when it has no translation)
+        // A pattern row fills its %s with the text it is given: give it the speed's name in the language too, or the
+        // translated line keeps the English "Max" (an exact row for the English line still wins without a pattern)
+        if (strcmp(sp, name) != 0) {
+            char line[FF_MENU_LABEL_MAX];
+            snprintf(line, sizeof line, "Off (%s saved)", sp);
+            const char* t2 = tr(line);
+            if (t2 && strcmp(t2, line) != 0) t = t2;
+        }
         snprintf(buf, n, "%s", t);
         keep(buf);
         return;
     }
-    ff_menu_name(name, sizeof name, speeds, ff_menu_value(speeds, saved_speed));
-    const char* off = tr("Off"), *sp = tr(name);
+    const char* off = tr("Off");
     if (!strcmp(off, "Off") && !strcmp(sp, name)) {  // no language, or one that translates neither: the line as it is
         snprintf(buf, n, "%s", whole);
         return;
