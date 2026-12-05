@@ -4,10 +4,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "ffspeed.h"
+extern "C" {
+#include "lang.h"  // (the menu's language, as menu.c has it)
+}
 #include "mic.h"
 #include "wifi.h"
 
@@ -285,6 +291,101 @@ static void test_ff_menu() {
     CHECK(off.speed == 0 && off.save == 0);
 }
 
+// the row's label in a language: it is built at runtime, so no table can hold it; it is looked up as a whole, else
+// from its pieces, and the menu's own lookup of the value name must then leave the finished line alone. lang_init
+// loads a language once per process, so each language runs in a child. `back` gets what the menu's lookup
+// (lang_tr of the value name, menu.c) gives back for the label.
+static bool label_in_language(const char* dir, const char* code, int value, int saved, char* out, size_t n,
+                              char* back, size_t nb) {
+    int fds[2];
+    if (pipe(fds) != 0) return false;
+    const pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return false; }
+    if (pid == 0) {
+        close(fds[0]);
+        setenv("BANANA_LANGUAGE", code, 1);
+        setenv("BANANA_LANG_DIR", dir, 1);
+        lang_init("bananads");
+        static const int speeds[4] = {0, 2, 3, 99};
+        char label[64], buf[192];
+        ff_menu_label_tr(label, sizeof label, speeds, value, saved, lang_tr, lang_keep);
+        const int len = snprintf(buf, sizeof buf, "%s\n%s\n", label, lang_tr(label));
+        if (len > 0 && write(fds[1], buf, (size_t)len) < 0) {}
+        _exit(0);
+    }
+    close(fds[1]);
+    char buf[192] = {0};
+    const ssize_t got = read(fds[0], buf, sizeof buf - 1);
+    close(fds[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (got <= 0) return false;
+    char* nl = strchr(buf, '\n');
+    if (!nl) return false;
+    *nl = 0;
+    char* second = nl + 1;
+    if (char* nl2 = strchr(second, '\n')) *nl2 = 0;
+    snprintf(out, n, "%s", buf);
+    snprintf(back, nb, "%s", second);
+    return true;
+}
+
+static bool write_text_file(const std::string& path, const std::string& text) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && ok;
+}
+
+// R065: no language may be left with an English Fast-forward row. The row's label is built at runtime ("Off (Max
+// saved)"), which no table holds, so it is looked up here: as a whole when a language has a row for it, else from its
+// pieces -- and the words the row is built from ("Off", "Max") are in every language's table.
+static void test_ff_menu_language() {
+    char dir_tmpl[] = "/tmp/bananads-lang-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
+    // a language with the two words the row is built from and no row for the composed line: every language today
+    CHECK(write_text_file(d + "/zz.tsv", "bananads\t\tOff\tZZOFF\nbananads\t\tMax\tZZMAX\n"));
+    // a language that has a row for the composed line, as a pattern (one row translates every saved speed)
+    CHECK(write_text_file(d + "/yy.tsv",
+                          "bananads\t\tOff\tYYOFF\nbananads\t\tMax\tYYMAX\nbananads\t\tOff (%s saved)\tYYOFF %s YYSAVED\n"));
+    // a language whose own words, put together, would match a row of its own if the finished line were looked up
+    // again: a line the frontend composed is drawn as it is
+    CHECK(write_text_file(d + "/xx.tsv",
+                          "bananads\t\tOff\tXXOFF\nbananads\t\tMax\tXXMAX\nbananads\t\tXXOFF (%s)\tXXROW %s XXEND\n"));
+
+    char label[64], back[64];
+    // English: the line as it is
+    CHECK(label_in_language(d.c_str(), "en", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "Off (Max saved)") == 0);
+    // a language with the words but no row for the line: both translated, no English word left in the row
+    CHECK(label_in_language(d.c_str(), "zz", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "ZZOFF (ZZMAX)") == 0);
+    CHECK(strstr(label, "saved") == nullptr);
+    CHECK(strcmp(back, label) == 0);  // the menu's own lookup gives the finished line back unchanged
+    // at another saved speed too; and a live value is one piece, which the menu translates itself
+    CHECK(label_in_language(d.c_str(), "zz", 0, 2, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "ZZOFF (2x)") == 0);
+    CHECK(label_in_language(d.c_str(), "zz", 3, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "Max") == 0);
+    CHECK(strcmp(back, "ZZMAX") == 0);
+    // a language with a row for the line: one piece, and the saved speed's own name is what the row fills in
+    CHECK(label_in_language(d.c_str(), "yy", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "YYOFF Max YYSAVED") == 0);
+    CHECK(strcmp(back, label) == 0);
+    // the finished line is not looked up again: a row that would match it must not rewrite what the row shows
+    CHECK(label_in_language(d.c_str(), "xx", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "XXOFF (XXMAX)") == 0);
+    CHECK(strcmp(back, label) == 0);
+
+    unlink((d + "/zz.tsv").c_str());
+    unlink((d + "/yy.tsv").c_str());
+    unlink((d + "/xx.tsv").c_str());
+    rmdir(d.c_str());
+}
+
 int main() {
     test_config();
     test_wifi_names();
@@ -292,6 +393,7 @@ int main() {
     test_mic();
     test_ff_speed();
     test_ff_menu();
+    test_ff_menu_language();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;

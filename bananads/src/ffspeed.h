@@ -10,6 +10,7 @@
 #pragma once
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace bananads {
@@ -45,6 +46,46 @@ inline void ff_menu_label(char* buf, size_t n, const int (&speeds)[4], int value
     ff_menu_name(name, sizeof name, speeds, ff_menu_value(speeds, saved_speed));
     snprintf(buf, n, "Off (%s saved)", name);
 }
+// The menu's language (lang.h): `tr` looks one piece up (lang_tr) and `keep` marks a finished line as already looked
+// up (lang_keep, so the menu's own lookup of the value name gives the finished line back as it is).
+typedef const char* (*FfTr)(const char*);
+typedef void (*FfKeep)(const char*);
+
+// The row's label in the menu's language. A live value's name is one piece, which the menu looks up as it is. While
+// fast-forward is off the line also names the saved speed, and it is built here at runtime, so it has to be looked up
+// here: the whole line first -- a language with a row for it, exactly or as the pattern "Off (%s saved)", translates
+// it in one piece -- and otherwise from its pieces, each looked up on its own, so a language that has "Off" and
+// "Max" but no such row keeps them translated instead of showing the English line. The finished line is marked as
+// looked up, so the menu does not look it up again as if it were English.
+//
+// (No language's table has a row for the composed line yet, and none has a word for "saved", so the second form is
+// what every language gets today: the row's own words translated, and nothing English left in it. The composed line
+// is what /run/banana/lang-missing-bananads.txt then lists for the translator, and one row "Off (%s saved)" per
+// language is all it takes to get the full sentence.)
+inline void ff_menu_label_tr(char* buf, size_t n, const int (&speeds)[4], int value, int saved_speed, FfTr tr,
+                             FfKeep keep) {
+    if (value) {  // one piece: the menu's own lookup translates it
+        ff_menu_name(buf, n, speeds, value);
+        return;
+    }
+    char whole[64], name[16];
+    ff_menu_label(whole, sizeof whole, speeds, value, saved_speed);
+    const char* t = tr(whole);
+    if (t && strcmp(t, whole) != 0) {  // (lang_tr hands back a copy of the text when it has no translation)
+        snprintf(buf, n, "%s", t);
+        keep(buf);
+        return;
+    }
+    ff_menu_name(name, sizeof name, speeds, ff_menu_value(speeds, saved_speed));
+    const char* off = tr("Off"), *sp = tr(name);
+    if (!strcmp(off, "Off") && !strcmp(sp, name)) {  // no language, or one that translates neither: the line as it is
+        snprintf(buf, n, "%s", whole);
+        return;
+    }
+    snprintf(buf, n, "%s (%s)", off, sp);
+    keep(buf);
+}
+
 // what the row's new value does: the speed to fast-forward at, and the speed to save for the next launch (0: keep the
 // saved one: Off only stops fast-forward for this game, so the speed that is saved stays saved)
 struct FfChoice {

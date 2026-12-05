@@ -74,6 +74,9 @@
 #include "cheats.h"
 #include "screenshot.h"
 #include "menu.h"
+extern "C" {
+#include "lang.h"  // (the menu's language: lang_tr / lang_keep, C linkage as menu.c has them)
+}
 #include "prof.h"
 #include "ra.h"
 #include "companion.h"
@@ -1853,7 +1856,9 @@ static const char* mh_opt_value_name(void*, int i, int v) {
     if (i == 1) return v == 0 ? "Edge + fog" : v == 1 ? "Edge only" : v == 2 ? "Fog only" : "Off";
     if (i == 3) {  // the live state, and, while it is off, the speed saved for the next launch
         static char label[32];
-        ff_menu_label(label, sizeof label, ff_speeds, v, g_opts.ff_speed);
+        // (the line is built at runtime, so it is looked up here: as a whole, else from its pieces -- the menu's own
+        // lookup of the value name then leaves it alone)
+        ff_menu_label_tr(label, sizeof label, ff_speeds, v, g_opts.ff_speed, lang_tr, lang_keep);
         return label;
     }
     return v ? "On" : "Off";
