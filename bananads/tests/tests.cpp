@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -253,6 +254,21 @@ static bool write_bytes(const std::string& path, size_t n, char c) {
     return fclose(f) == 0 && ok;
 }
 
+// the bytes are in one of the files of the folder (a save that was replaced is kept beside the new one)
+static bool bytes_in_dir(const std::string& dir, const std::string& bytes) {
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) return false;
+    bool found = false;
+    while (dirent* e = readdir(dp)) {
+        if (read_bytes(dir + "/" + e->d_name) == bytes) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
 static void test_dsi_saves() {
     char dir_tmpl[] = "/tmp/bananads-save-test-XXXXXX";
     char* dir = mkdtemp(dir_tmpl);
@@ -308,6 +324,51 @@ static void test_dsi_saves() {
     rmdir(d.c_str());
 }
 
+// The round trip (R043): an external save of the wrong length is refused at the setup, the game plays on the NAND's
+// own save, and the export at the quit must not destroy the user's file: its bytes must still be there.
+static void test_dsi_save_round_trip() {
+    char dir_tmpl[] = "/tmp/bananads-save-rt-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
+    const std::string save = d + "/game.public.sav";
+    const uint32_t title_size = 0x2000;  // the title header's save size
+    const size_t other = 0x1000;         // the user's file: of another tool's making, of another length
+
+    // the user's only copy
+    CHECK(write_bytes(save, other, 'u'));
+
+    // the setup: the external file is not this title's save, so it is not imported and the NAND's save is kept
+    std::string nand(title_size, '\0');  // the NAND's save, as the game found it: blank
+    bool imported = false;
+    uint64_t actual = 0;
+    if (dsi_save_file_ok(save, title_size, &actual)) {
+        imported = true;
+        nand = read_bytes(save);
+    }
+    CHECK(!imported);
+    CHECK(actual == other);                       // the file was measured, not taken
+    CHECK(nand == std::string(title_size, '\0'));  // the NAND's save is as it was
+
+    // the game plays: it writes its own save into the NAND
+    nand.assign(title_size, 'n');
+
+    // the export at the quit: the NAND's save out, over the user's file
+    CHECK(dsi_save_export_atomic(save, title_size, [&](const std::string& tmp) {
+        return write_bytes(tmp, nand.size(), nand[0]);
+    }));
+    CHECK(read_bytes(save) == std::string(title_size, 'n'));  // the game's save is in place
+    // the user's bytes must not be lost: they must still be somewhere in the save's folder
+    CHECK(bytes_in_dir(d, std::string(other, 'u')));
+    // and the export leaves no temporary behind
+    CHECK(access((save + ".tmp").c_str(), F_OK) != 0);
+
+    unlink(save.c_str());
+    unlink((save + ".bak").c_str());
+    rmdir(d.c_str());
+}
+
 int main() {
     test_config();
     test_wifi_names();
@@ -315,6 +376,7 @@ int main() {
     test_mic();
     test_ff_speed();
     test_dsi_saves();
+    test_dsi_save_round_trip();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;

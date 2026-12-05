@@ -127,8 +127,11 @@ bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
     const std::string tmp = path + ".tmp", bak = path + ".bak";
     unlink(tmp.c_str());
     struct stat st{};
-    // melonDS's ExportFile ignores its own short reads and writes; a save of the wrong length is the one failure it
-    // leaves visible, so check what it wrote before that file may replace the good one.
+    // Known limit (melonDS's ExportFile, DSi_NAND.cpp:695): it ignores what f_read returned and writes blocklen
+    // bytes whatever it read, so a short read leaves a file of the right length with the wrong bytes in it. The
+    // length check below cannot see that (it only catches a whole export of the wrong length); catching it needs
+    // melonDS to check f_read itself. What is caught here is the length: a save of the wrong length is the one
+    // failure an export leaves visible, so check what it wrote before that file may replace the good one.
     bool ok = write(tmp) && stat(tmp.c_str(), &st) == 0 && (uint64_t)st.st_size == expected_size;
     int fd = ok ? open(tmp.c_str(), O_RDWR | O_CLOEXEC) : -1;
     ok = ok && fd >= 0 && fsync(fd) == 0;
@@ -537,6 +540,9 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
             u32 title_version = 0xFFFFFFFF;
             NDSHeader title_header{};
             m.GetTitleInfo(cat, id, title_version, &title_header, nullptr);
+            if (title_version == 0xFFFFFFFF)
+                Log(LogLevel::Warn, "[dsi] the title %08x/%08x's header could not be read: no save is imported\n", cat,
+                    id);
             const std::string base = save_path_.substr(0, save_path_.size() - 4);
             const struct { int type; const char* ext; uint32_t size; const char* name; } saves[] = {
                 {DSi_NAND::TitleData_PublicSav, ".public.sav", title_header.DSiPublicSavSize, "public"},
@@ -575,7 +581,11 @@ void Emu::export_dsi_saves() {
     u32 title_version = 0xFFFFFFFF;
     NDSHeader title_header{};
     m.GetTitleInfo(dsi_title_cat_, dsi_title_id_, title_version, &title_header, nullptr);
-    if (title_version == 0xFFFFFFFF) return;
+    if (title_version == 0xFFFFFFFF) {
+        Log(LogLevel::Error, "[dsi] the title %08x/%08x's header could not be read: no save is written\n",
+            dsi_title_cat_, dsi_title_id_);
+        return;
+    }
     const std::string base = save_path_.substr(0, save_path_.size() - 4);
     const struct { int type; const char* ext; uint32_t size; } saves[] = {
         {DSi_NAND::TitleData_PublicSav, ".public.sav", title_header.DSiPublicSavSize},
