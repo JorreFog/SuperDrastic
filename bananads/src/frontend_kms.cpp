@@ -1812,6 +1812,7 @@ struct MenuOpts {
     bool edge = true, fog = true;
     bool fps = false;  // kms.fps: the FPS counter
     int ff_speed = 2;  // kms.ff_speed: fast-forward's speed when the hotkey turns it on (2, 3 or 99, Max)
+    bool ff_off = false;  // live fast-forward is off (starts false: the row shows the saved speed at a relaunch)
 };
 static MenuOpts g_opts;
 static void opts_init(const Config& cfg, Display& dp) {
@@ -1833,14 +1834,16 @@ static void opts_init(const Config& cfg, Display& dp) {
     o.fog = cfg.flag("render.fog", true);
     o.fps = cfg.flag("kms.fps", false);
     o.ff_speed = ff_speed_of(cfg.str("kms.ff_speed", "2"));  // (ffspeed.h: "max" too, as save_opt writes it)
+    o.ff_off = false;  // fast-forward starts off, but the row shows the saved speed (not Off) at a launch
 }
-static const int ff_speeds[4] = {0, 2, 3, 99};  // the menu's Fast-forward values: Off, 2x, 3x, Max
 static void save_opt(const char* key, const std::string& v) {
     const char* data = getenv("BANANADS_DATA");
     set_kv(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", key, v, " = ");
 }
+// fast-forward at speed (0: off); the row then shows it (at a relaunch ff_off starts false, so the saved speed shows)
+static void ff_set(int speed) { g_ff = speed; g_opts.ff_off = speed == 0; }
 // F + X: fast-forward on at the speed last chosen in the menu, or off
-static void ff_toggle() { g_ff = g_ff.load() ? 0 : g_opts.ff_speed; }
+static void ff_toggle() { ff_set(g_ff.load() ? 0 : g_opts.ff_speed); }
 // the rows: Shader, 3D effects (edge marking and fog, one row since the Cheats row came), FPS counter, Fast-forward
 static int mh_opt_count(void*) { return 4; }
 static const char* mh_opt_label(void*, int i) {
@@ -1855,10 +1858,7 @@ static const char* mh_opt_value_name(void*, int i, int v) {
     return v ? "On" : "Off";
 }
 static int mh_opt_get(void*, int i) {
-    if (i == 3) {
-        const int f = g_ff.load();
-        return f == 2 ? 1 : f == 3 ? 2 : f ? 3 : 0;
-    }
+    if (i == 3) return ff_menu_value(g_opts.ff_speed, g_opts.ff_off);  // the saved speed, not the live hotkey
     if (i == 1) return g_opts.edge ? (g_opts.fog ? 0 : 1) : (g_opts.fog ? 2 : 3);
     return i == 0 ? g_opts.shader : g_opts.fps;
 }
@@ -1879,10 +1879,11 @@ static void mh_opt_set(void* c, int i, int v) {
         save_opt("kms.fps", v ? "on" : "off");
     } else if (i == 3) {
         if (v < 0 || v > 3) return;
-        g_ff = ff_speeds[v];  // (on for this game only; the speed is kept for the hotkey)
+        const int speed = ff_menu_speed(v);
+        ff_set(speed);  // (on for this game only; the speed is kept for the hotkey)
         if (v) {
-            g_opts.ff_speed = ff_speeds[v];
-            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(ff_speeds[v]));
+            g_opts.ff_speed = speed;
+            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(speed));
         }
     } else if (i == 1) {
         if (v < 0 || v > 3) return;
@@ -2543,7 +2544,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         }
         if (ff_held) {  // (R2's release went to the menu)
             ff_held = false;
-            g_ff = 0;
+            ff_set(0);
         }
         {
             std::lock_guard<std::mutex> l(pm);
@@ -2702,10 +2703,10 @@ int run_kms(Emu& emu, const Config& cfg) {
                     }
                     if (x.code == BTN_TR2) {  // R2 held: fast-forward while it's down, at the F + X toggle's speed
                         if (x.value && !g_ff.load()) {
-                            g_ff = g_opts.ff_speed;
+                            ff_set(g_opts.ff_speed);
                             ff_held = true;
                         } else if (!x.value && ff_held) {
-                            g_ff = 0;
+                            ff_set(0);
                             ff_held = false;
                         }
                         continue;

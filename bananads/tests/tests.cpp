@@ -229,12 +229,32 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+// the in-game Fast-forward row: Off, 2x, 3x, Max (frontend_kms mh_opt_get/mh_opt_set)
+static void test_ff_menu() {
+    // a relaunch: kms.ff_speed was saved, and the row shows it even though fast-forward is off until the hotkey
+    CHECK(ff_menu_value(ff_speed_of("2"), false) == 1);
+    CHECK(ff_menu_value(ff_speed_of("3"), false) == 2);
+    CHECK(ff_menu_value(ff_speed_of("max"), false) == 3);
+    // Off: the row shows it while fast-forward is off, but the saved speed stays for the next start
+    CHECK(ff_menu_value(ff_speed_of("max"), true) == 0);
+    // every row value sets the speed it names, and reads back as itself
+    for (int v = 0; v < 4; v++) {
+        const int speed = ff_menu_speed(v);
+        CHECK(ff_menu_value(speed, v == 0) == v);
+    }
+    CHECK(ff_menu_speed(0) == 0);
+    CHECK(ff_menu_speed(1) == 2);
+    CHECK(ff_menu_speed(2) == 3);
+    CHECK(ff_menu_speed(3) == 99);
+}
+
 int main() {
     test_config();
     test_wifi_names();
     test_dns_frames();
     test_mic();
     test_ff_speed();
+    test_ff_menu();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;
