@@ -107,6 +107,37 @@ static bool write_file_atomic(const std::string& path, const void* data, size_t 
     return ok && rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t* actual_size) {
+    struct stat st{};
+    const bool exists = stat(path.c_str(), &st) == 0;
+    const uint64_t size = exists ? (uint64_t)st.st_size : 0;
+    if (actual_size) *actual_size = size;
+    if (!exists || !S_ISREG(st.st_mode) || expected_size == 0 || size != expected_size) return false;
+    // ImportTitleData removes the NAND's save before it copies this one in: a file that can't be read must not get
+    // that far, or the good save would be gone with nothing to replace it.
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
+
+bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
+                            const std::function<bool(const std::string&)>& write) {
+    if (expected_size == 0) return false;
+    const std::string tmp = path + ".tmp";
+    unlink(tmp.c_str());
+    struct stat st{};
+    // melonDS's ExportFile ignores its own short reads and writes; a save of the wrong length is the one failure it
+    // leaves visible, so check what it wrote before that file may replace the good one.
+    bool ok = write(tmp) && stat(tmp.c_str(), &st) == 0 && (uint64_t)st.st_size == expected_size;
+    int fd = ok ? open(tmp.c_str(), O_RDWR | O_CLOEXEC) : -1;
+    ok = ok && fd >= 0 && fsync(fd) == 0;
+    if (fd >= 0) close(fd);
+    ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) unlink(tmp.c_str());
+    return ok;
+}
+
 static uint64_t now_us() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -319,7 +350,8 @@ std::unique_ptr<NDS> Emu::make_dsi(NDSArgs&& args) {
 // own BIOS (the NAND's keys come from it) and the user's dsi_nand.bin, BananaDS runs the game on a working copy of
 // that NAND (never on the user's file: <data>/dsi/nand.bin, copied once), with the title installed into it, and the
 // saves as files beside the other saves (<game>.public.sav, <game>.private.sav): put in at the start when newer than
-// the copy, written out at quit.
+// the copy and exactly the length the title's header gives (a truncated one is left alone), written out at quit
+// through a temporary file that is renamed over the old one only once it is complete.
 static void nand_ids(const u8* rom, u32& cat, u32& id) {
     id = le32(rom + 0x230);
     cat = le32(rom + 0x234);
@@ -495,12 +527,30 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
             }
             dsi_title_cat_ = cat;
             dsi_title_id_ = id;
+            // The save sizes are the installed title's header's (melonDS made the NAND's saves exactly that long):
+            // an external save of another length is a truncated or foreign file, not this title's save.
+            u32 title_version = 0xFFFFFFFF;
+            NDSHeader title_header{};
+            m.GetTitleInfo(cat, id, title_version, &title_header, nullptr);
             const std::string base = save_path_.substr(0, save_path_.size() - 4);
-            const struct { int type; const char* ext; } saves[] = {{DSi_NAND::TitleData_PublicSav, ".public.sav"},
-                                                                {DSi_NAND::TitleData_PrivateSav, ".private.sav"}};
+            const struct { int type; const char* ext; uint32_t size; const char* name; } saves[] = {
+                {DSi_NAND::TitleData_PublicSav, ".public.sav", title_header.DSiPublicSavSize, "public"},
+                {DSi_NAND::TitleData_PrivateSav, ".private.sav", title_header.DSiPrivateSavSize, "private"}};
             for (auto& sv : saves) {
+                if (sv.size == 0) continue;  // this title has no save of that kind
                 const std::string p = base + sv.ext;
-                if ((fresh || mtime_of(p) > mtime_of(copy)) && m.ImportTitleData(cat, id, sv.type, p.c_str()))
+                if (!(fresh || mtime_of(p) > mtime_of(copy))) continue;
+                struct stat pst{};
+                if (stat(p.c_str(), &pst) != 0) continue;
+                uint64_t actual = 0;
+                if (!dsi_save_file_ok(p, sv.size, &actual)) {
+                    // (the external one is left alone: it may be the only copy of an older save)
+                    Log(LogLevel::Warn,
+                        "[dsi] %s is %llu bytes, but the title's %s save is %u bytes: keeping the NAND's save\n",
+                        p.c_str(), (unsigned long long)actual, sv.name, sv.size);
+                    continue;
+                }
+                if (m.ImportTitleData(cat, id, sv.type, p.c_str()))
                     Log(LogLevel::Info, "[dsi] save %s into the NAND\n", p.c_str());
             }
         }
@@ -517,10 +567,25 @@ void Emu::export_dsi_saves() {
     if (!img || !*img) return;
     DSi_NAND::NANDMount m(*img);
     if (!m) return;
+    u32 title_version = 0xFFFFFFFF;
+    NDSHeader title_header{};
+    m.GetTitleInfo(dsi_title_cat_, dsi_title_id_, title_version, &title_header, nullptr);
+    if (title_version == 0xFFFFFFFF) return;
     const std::string base = save_path_.substr(0, save_path_.size() - 4);
-    if (m.ExportTitleData(dsi_title_cat_, dsi_title_id_, DSi_NAND::TitleData_PublicSav, (base + ".public.sav").c_str()))
-        Log(LogLevel::Info, "[dsi] save %s.public.sav written\n", base.c_str());
-    m.ExportTitleData(dsi_title_cat_, dsi_title_id_, DSi_NAND::TitleData_PrivateSav, (base + ".private.sav").c_str());
+    const struct { int type; const char* ext; uint32_t size; } saves[] = {
+        {DSi_NAND::TitleData_PublicSav, ".public.sav", title_header.DSiPublicSavSize},
+        {DSi_NAND::TitleData_PrivateSav, ".private.sav", title_header.DSiPrivateSavSize}};
+    for (const auto& sv : saves) {
+        if (sv.size == 0) continue;  // this title has no save of that kind
+        const std::string p = base + sv.ext;
+        const bool ok = dsi_save_export_atomic(p, sv.size, [&](const std::string& tmp) {
+            return m.ExportTitleData(dsi_title_cat_, dsi_title_id_, sv.type, tmp.c_str());
+        });
+        if (!ok)
+            Log(LogLevel::Error, "[dsi] save %s not written; the previous one is kept\n", p.c_str());
+        else if (sv.type == DSi_NAND::TitleData_PublicSav)
+            Log(LogLevel::Info, "[dsi] save %s written\n", p.c_str());
+    }
 }
 
 // Without the user's NAND, the DSi's region and languages (HWINFO_S.dat, which melonDS's direct boot copies to

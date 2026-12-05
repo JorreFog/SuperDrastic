@@ -4,9 +4,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "config.h"
+#include "emu.h"
 #include "ffspeed.h"
 #include "mic.h"
 #include "wifi.h"
@@ -229,12 +232,79 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+// DSiWare saves (R043): an external save of the wrong length must not replace the NAND's, and an export must never
+// leave half a save where the good one was.
+static std::string read_bytes(const std::string& path) {
+    std::string out;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
+
+static bool write_bytes(const std::string& path, size_t n, char c) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::vector<char> b(n, c);
+    const bool ok = n == 0 || fwrite(b.data(), 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static void test_dsi_saves() {
+    char dir_tmpl[] = "/tmp/bananads-save-test-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
+    const std::string save = d + "/game.public.sav";
+    const std::string tmp = save + ".tmp";
+    const uint32_t full = 0x2000, half = full / 2;
+
+    uint64_t actual = 1;
+    CHECK(!dsi_save_file_ok(save, full));  // no file: nothing to import
+    CHECK(write_bytes(save, 0, 0));
+    CHECK(!dsi_save_file_ok(save, full, &actual));
+    CHECK(actual == 0);  // a zero-length export is not this title's save
+    CHECK(write_bytes(save, half, 'h'));
+    CHECK(!dsi_save_file_ok(save, full, &actual));
+    CHECK(actual == half);  // half of one isn't either
+    CHECK(write_bytes(save, full, 'f'));
+    CHECK(dsi_save_file_ok(save, full, &actual));
+    CHECK(actual == full);
+    CHECK(!dsi_save_file_ok(save, full + 1));  // nor is a longer file
+    CHECK(!dsi_save_file_ok(save, 0));         // a title with no public save takes none
+
+    // Until the whole save is in the temporary, the old file stays; a failure leaves no partial destination.
+    CHECK(write_bytes(save, 3, 'o'));
+    CHECK(!dsi_save_export_atomic(save, full, [&](const std::string& t) {
+        return write_bytes(t, full, 'n') && false;  // the write failed after writing a whole save
+    }));
+    CHECK(read_bytes(save) == std::string(3, 'o'));
+    CHECK(access(tmp.c_str(), F_OK) != 0);
+    CHECK(!dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, half, 'n'); }));
+    CHECK(read_bytes(save) == std::string(3, 'o'));
+    CHECK(access(tmp.c_str(), F_OK) != 0);
+    CHECK(dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, full, 'n'); }));
+    CHECK(read_bytes(save) == std::string(full, 'n'));
+    CHECK(access(tmp.c_str(), F_OK) != 0);
+    bool called = false;
+    CHECK(!dsi_save_export_atomic(save, 0, [&](const std::string&) { called = true; return true; }));
+    CHECK(!called);
+
+    unlink(save.c_str());
+    rmdir(d.c_str());
+}
+
 int main() {
     test_config();
     test_wifi_names();
     test_dns_frames();
     test_mic();
     test_ff_speed();
+    test_dsi_saves();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;

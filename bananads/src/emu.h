@@ -44,6 +44,18 @@ extern int g_emu_core;
 extern int g_emu_share;
 void sched_off_emu_core();
 
+// A DSiWare save file beside the game (<game>.public.sav, .private.sav) replaces the one in the NAND only when its
+// length is exactly the title header's save size and it can be read: a truncated export would otherwise be imported
+// and the game would call its save corrupted. A wrong-length, missing or unreadable file is not imported.
+// `actual_size`, if given, gets the file's length (0 when there is none).
+bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t* actual_size = nullptr);
+
+// Export one save: `write` writes it to `path + ".tmp"`; this checks that the whole save was written (its length is
+// `expected_size`), fsyncs it and renames it over `path`. On any failure `path` is left as it was and the temporary
+// is removed, so an interrupted export can't replace a good save with half of one.
+bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
+                            const std::function<bool(const std::string&)>& write);
+
 class Emu {
 public:
     explicit Emu(const Config& cfg);
