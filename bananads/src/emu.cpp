@@ -124,7 +124,7 @@ bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t*
 bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
                             const std::function<bool(const std::string&)>& write) {
     if (expected_size == 0) return false;
-    const std::string tmp = path + ".tmp";
+    const std::string tmp = path + ".tmp", bak = path + ".bak";
     unlink(tmp.c_str());
     struct stat st{};
     // melonDS's ExportFile ignores its own short reads and writes; a save of the wrong length is the one failure it
@@ -133,9 +133,14 @@ bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
     int fd = ok ? open(tmp.c_str(), O_RDWR | O_CLOEXEC) : -1;
     ok = ok && fd >= 0 && fsync(fd) == 0;
     if (fd >= 0) close(fd);
-    ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
-    if (!ok) unlink(tmp.c_str());
-    return ok;
+    // Keep the save being replaced until the new one is in place: a rejected import at quit is not a reason to lose
+    // the game's previous save. A failed export restores it; a good one leaves it as the previous save.
+    const bool had_old = lstat(path.c_str(), &st) == 0;
+    if (ok && had_old) ok = S_ISREG(st.st_mode) && rename(path.c_str(), bak.c_str()) == 0;
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) return true;
+    unlink(tmp.c_str());
+    if (had_old) rename(bak.c_str(), path.c_str());
+    return false;
 }
 
 static uint64_t now_us() {

@@ -279,20 +279,30 @@ static void test_dsi_saves() {
 
     // Until the whole save is in the temporary, the old file stays; a failure leaves no partial destination.
     CHECK(write_bytes(save, 3, 'o'));
+    const std::string bak = save + ".bak";
     CHECK(!dsi_save_export_atomic(save, full, [&](const std::string& t) {
         return write_bytes(t, full, 'n') && false;  // the write failed after writing a whole save
     }));
     CHECK(read_bytes(save) == std::string(3, 'o'));
     CHECK(access(tmp.c_str(), F_OK) != 0);
+    CHECK(access(bak.c_str(), F_OK) != 0);  // restored, not left aside
     CHECK(!dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, half, 'n'); }));
     CHECK(read_bytes(save) == std::string(3, 'o'));
     CHECK(access(tmp.c_str(), F_OK) != 0);
+    CHECK(access(bak.c_str(), F_OK) != 0);
     CHECK(dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, full, 'n'); }));
     CHECK(read_bytes(save) == std::string(full, 'n'));
+    CHECK(read_bytes(bak) == std::string(3, 'o'));  // the save it replaced, kept as the previous one
     CHECK(access(tmp.c_str(), F_OK) != 0);
     bool called = false;
     CHECK(!dsi_save_export_atomic(save, 0, [&](const std::string&) { called = true; return true; }));
     CHECK(!called);
+    // a first save has nothing to keep aside
+    unlink(save.c_str());
+    unlink(bak.c_str());
+    CHECK(dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, full, 'z'); }));
+    CHECK(read_bytes(save) == std::string(full, 'z'));
+    CHECK(access(bak.c_str(), F_OK) != 0);
 
     unlink(save.c_str());
     rmdir(d.c_str());
