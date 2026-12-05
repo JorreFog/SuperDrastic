@@ -121,9 +121,22 @@ bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t*
     return true;
 }
 
+// A name no export ever rotates. The export keeps its own previous save as ".bak" and overwrites that on the next
+// successful export, so a file that must stay recoverable for good cannot live there. An existing copy is never
+// overwritten: the next free ".rejected", ".rejected.1", ... is used instead.
+static std::string dsi_rejected_name(const std::string& path) {
+    for (int n = 0; n < 1000; n++) {
+        const std::string cand = n == 0 ? path + ".rejected" : path + ".rejected." + std::to_string(n);
+        struct stat st{};
+        if (lstat(cand.c_str(), &st) != 0) return cand;
+    }
+    return std::string();
+}
+
 bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
-                            const std::function<bool(const std::string&)>& write) {
+                            const std::function<bool(const std::string&)>& write, std::string* replaced_kept_as) {
     if (expected_size == 0) return false;
+    if (replaced_kept_as) replaced_kept_as->clear();
     const std::string tmp = path + ".tmp", bak = path + ".bak";
     unlink(tmp.c_str());
     struct stat st{};
@@ -136,13 +149,31 @@ bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
     int fd = ok ? open(tmp.c_str(), O_RDWR | O_CLOEXEC) : -1;
     ok = ok && fd >= 0 && fsync(fd) == 0;
     if (fd >= 0) close(fd);
-    // Keep the save being replaced until the new one is in place: a rejected import at quit is not a reason to lose
-    // the game's previous save. A failed export restores it; a good one leaves it as the previous save.
+    // Keep the file being replaced until the new one is in place, and decide where it goes by what it is. A
+    // file of this title's save length is the previous export: it becomes ".bak", which the next successful export
+    // rotates away, as before. Anything else at this path is a file the title never wrote -- a save the import gate
+    // refused, or a foreign one the gate never looked at because it was older than the NAND's copy -- and goes to a
+    // name no export rotates, so it stays recoverable through every later session and export.
     const bool had_old = lstat(path.c_str(), &st) == 0;
-    if (ok && had_old) ok = S_ISREG(st.st_mode) && rename(path.c_str(), bak.c_str()) == 0;
-    if (ok && rename(tmp.c_str(), path.c_str()) == 0) return true;
+    std::string moved;
+    bool moved_ok = false;
+    if (ok && had_old) {
+        if (!S_ISREG(st.st_mode)) ok = false;  // not a file: refuse, as before, rather than move it aside
+        else {
+            moved = (uint64_t)st.st_size == expected_size ? bak : dsi_rejected_name(path);
+            ok = !moved.empty();
+            moved_ok = ok && rename(path.c_str(), moved.c_str()) == 0;
+            ok = moved_ok;
+        }
+    }
+    if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
+        if (replaced_kept_as) *replaced_kept_as = moved;
+        return true;
+    }
     unlink(tmp.c_str());
-    if (had_old) rename(bak.c_str(), path.c_str());
+    // Only put back what this call actually moved: restoring unconditionally could rename an older ".bak" over a
+    // save that is still in place.
+    if (moved_ok) rename(moved.c_str(), path.c_str());
     return false;
 }
 
@@ -555,7 +586,7 @@ std::optional<DSi_NAND::NANDImage> Emu::setup_nand(const std::array<uint8_t, 0x1
                 if (stat(p.c_str(), &pst) != 0) continue;
                 uint64_t actual = 0;
                 if (!dsi_save_file_ok(p, sv.size, &actual)) {
-                    // (the external one is left alone: it may be the only copy of an older save)
+                    // (the external one is left alone here; the export at the quit moves it to a name it never rotates)
                     Log(LogLevel::Warn,
                         "[dsi] %s is %llu bytes, but the title's %s save is %u bytes: keeping the NAND's save\n",
                         p.c_str(), (unsigned long long)actual, sv.name, sv.size);
@@ -593,13 +624,22 @@ void Emu::export_dsi_saves() {
     for (const auto& sv : saves) {
         if (sv.size == 0) continue;  // this title has no save of that kind
         const std::string p = base + sv.ext;
-        const bool ok = dsi_save_export_atomic(p, sv.size, [&](const std::string& tmp) {
-            return m.ExportTitleData(dsi_title_cat_, dsi_title_id_, sv.type, tmp.c_str());
-        });
+        std::string kept_as;
+        const bool ok = dsi_save_export_atomic(
+            p, sv.size,
+            [&](const std::string& tmp) {
+                return m.ExportTitleData(dsi_title_cat_, dsi_title_id_, sv.type, tmp.c_str());
+            },
+            &kept_as);
         if (!ok)
             Log(LogLevel::Error, "[dsi] save %s not written; the previous one is kept\n", p.c_str());
-        else if (sv.type == DSi_NAND::TitleData_PublicSav)
-            Log(LogLevel::Info, "[dsi] save %s written\n", p.c_str());
+        else {
+            if (sv.type == DSi_NAND::TitleData_PublicSav) Log(LogLevel::Info, "[dsi] save %s written\n", p.c_str());
+            // a file this title never wrote is set aside for good; say where, or it looks lost
+            if (kept_as.size() > p.size() && kept_as.compare(0, p.size(), p) == 0 &&
+                kept_as.compare(p.size(), 9, ".rejected") == 0)
+                Log(LogLevel::Warn, "[dsi] %s was not this title's save: kept as %s\n", p.c_str(), kept_as.c_str());
+        }
     }
 }
 

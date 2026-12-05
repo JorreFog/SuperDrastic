@@ -53,8 +53,16 @@ bool dsi_save_file_ok(const std::string& path, uint32_t expected_size, uint64_t*
 // Export one save: `write` writes it to `path + ".tmp"`; this checks that the whole save was written (its length is
 // `expected_size`), fsyncs it and renames it over `path`. On any failure `path` is left as it was and the temporary
 // is removed, so an interrupted export can't replace a good save with half of one.
+//
+// The file `path` held is kept, and where depends on what it is: a file of `expected_size` bytes is the previous
+// export and becomes `path + ".bak"` (which the next successful export rotates away, as before). Any other file
+// is one this title never wrote -- a save the import gate refused, or a foreign one the gate never looked at --
+// and is moved to `path + ".rejected"` (or `.rejected.1`, `.rejected.2` ... when that name is taken; a copy already
+// kept is never overwritten). No export rotates those names, so such a file stays recoverable through any number
+// of later sessions and exports. `replaced_kept_as`, if given, receives the name the replaced file was kept under.
 bool dsi_save_export_atomic(const std::string& path, uint32_t expected_size,
-                            const std::function<bool(const std::string&)>& write);
+                            const std::function<bool(const std::string&)>& write,
+                            std::string* replaced_kept_as = nullptr);
 
 class Emu {
 public:
