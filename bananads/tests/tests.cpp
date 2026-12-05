@@ -4,9 +4,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "config.h"
+#include "emu.h"
 #include "ffspeed.h"
 #include "mic.h"
 #include "wifi.h"
@@ -229,12 +233,199 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+// DSiWare saves (R043): an external save of the wrong length must not replace the NAND's, and an export must never
+// leave half a save where the good one was.
+static std::string read_bytes(const std::string& path) {
+    std::string out;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
+
+static bool write_bytes(const std::string& path, size_t n, char c) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::vector<char> b(n, c);
+    const bool ok = n == 0 || fwrite(b.data(), 1, n, f) == n;
+    return fclose(f) == 0 && ok;
+}
+
+static bool write_str(const std::string& path, const std::string& b) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = b.empty() || fwrite(b.data(), 1, b.size(), f) == b.size();
+    return fclose(f) == 0 && ok;
+}
+
+// the bytes are in one of the files of the folder (a save that was replaced is kept beside the new one)
+static bool bytes_in_dir(const std::string& dir, const std::string& bytes) {
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) return false;
+    bool found = false;
+    while (dirent* e = readdir(dp)) {
+        if (read_bytes(dir + "/" + e->d_name) == bytes) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+static void test_dsi_saves() {
+    char dir_tmpl[] = "/tmp/bananads-save-test-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
+    const std::string save = d + "/game.public.sav";
+    const std::string tmp = save + ".tmp";
+    const uint32_t full = 0x2000, half = full / 2;
+
+    uint64_t actual = 1;
+    CHECK(!dsi_save_file_ok(save, full));  // no file: nothing to import
+    CHECK(write_bytes(save, 0, 0));
+    CHECK(!dsi_save_file_ok(save, full, &actual));
+    CHECK(actual == 0);  // a zero-length export is not this title's save
+    CHECK(write_bytes(save, half, 'h'));
+    CHECK(!dsi_save_file_ok(save, full, &actual));
+    CHECK(actual == half);  // half of one isn't either
+    CHECK(write_bytes(save, full, 'f'));
+    CHECK(dsi_save_file_ok(save, full, &actual));
+    CHECK(actual == full);
+    CHECK(!dsi_save_file_ok(save, full + 1));  // nor is a longer file
+    CHECK(!dsi_save_file_ok(save, 0));         // a title with no public save takes none
+
+    // Until the whole save is in the temporary, the old file stays; a failure leaves no partial destination and
+    // moves nothing aside.
+    CHECK(write_bytes(save, 3, 'o'));  // a file this title never wrote
+    const std::string bak = save + ".bak", rej = save + ".rejected";
+    CHECK(!dsi_save_export_atomic(save, full, [&](const std::string& t) {
+        return write_bytes(t, full, 'n') && false;  // the write failed after writing a whole save
+    }));
+    CHECK(read_bytes(save) == std::string(3, 'o'));
+    CHECK(access(tmp.c_str(), F_OK) != 0);
+    CHECK(access(bak.c_str(), F_OK) != 0);
+    CHECK(access(rej.c_str(), F_OK) != 0);
+    CHECK(!dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, half, 'n'); }));
+    CHECK(read_bytes(save) == std::string(3, 'o'));
+    CHECK(access(tmp.c_str(), F_OK) != 0);
+    CHECK(access(rej.c_str(), F_OK) != 0);
+    // A good export replaces it, and a file the title never wrote goes to a name no export rotates: ".bak" is the
+    // previous save of this title and the next export overwrites it.
+    std::string kept_as;
+    CHECK(dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, full, 'n'); }, &kept_as));
+    CHECK(read_bytes(save) == std::string(full, 'n'));
+    CHECK(kept_as == rej);
+    CHECK(read_bytes(rej) == std::string(3, 'o'));
+    CHECK(access(bak.c_str(), F_OK) != 0);
+    CHECK(access(tmp.c_str(), F_OK) != 0);
+    // The next one replaces a save of this title's own length: that one becomes ".bak", and ".rejected" stays.
+    CHECK(dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, full, 'm'); }, &kept_as));
+    CHECK(read_bytes(save) == std::string(full, 'm'));
+    CHECK(kept_as == bak);
+    CHECK(read_bytes(bak) == std::string(full, 'n'));
+    CHECK(read_bytes(rej) == std::string(3, 'o'));
+    bool called = false;
+    CHECK(!dsi_save_export_atomic(save, 0, [&](const std::string&) { called = true; return true; }));
+    CHECK(!called);
+    // a first save has nothing to keep aside
+    unlink(save.c_str());
+    unlink(bak.c_str());
+    unlink(rej.c_str());
+    CHECK(dsi_save_export_atomic(save, full, [&](const std::string& t) { return write_bytes(t, full, 'z'); }));
+    CHECK(read_bytes(save) == std::string(full, 'z'));
+    CHECK(access(bak.c_str(), F_OK) != 0);
+    CHECK(access(rej.c_str(), F_OK) != 0);
+
+    unlink(save.c_str());
+    rmdir(d.c_str());
+}
+
+// The whole lifecycle, more than once (R043): an external save of the wrong length is refused at the setup, the game
+// plays on the NAND's own save, and the export at the quit must not destroy the user's file -- not in the first
+// session and not in any later one. The first correction kept it for exactly one session, because every successful
+// export rotated ".bak" over it, so this runs several import -> play -> quit -> export cycles.
+static void test_dsi_save_cycles() {
+    char dir_tmpl[] = "/tmp/bananads-save-rt-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
+    const std::string save = d + "/game.public.sav", kept = save + ".rejected";
+    const uint32_t title_size = 0x2000;  // the title header's save size
+    const size_t other = 0x1000;         // the user's file: of another tool's making, of another length
+    const std::string user(other, 'u');  // the user's only copy
+
+    CHECK(write_str(save, user));
+
+    std::string nand(title_size, '\0');  // the NAND's save, as the game found it: blank
+    for (int session = 1; session <= 5; session++) {
+        // the setup: the external file is not this title's save, so it is not imported and the NAND's save is kept
+        uint64_t actual = 0;
+        const bool admitted = dsi_save_file_ok(save, title_size, &actual);
+        if (admitted) nand = read_bytes(save);
+        if (session == 1) {
+            CHECK(!admitted);
+            CHECK(actual == other);                       // the file was measured, not taken
+            CHECK(nand == std::string(title_size, '\0'));  // the NAND's save is as it was
+        }
+        // the game plays: it writes its own save into the NAND (a different one every session)
+        nand.assign(title_size, (char)('a' + session - 1));
+        // the export at the quit
+        std::string kept_as;
+        CHECK(dsi_save_export_atomic(
+            save, title_size, [&](const std::string& tmp) { return write_str(tmp, nand); }, &kept_as));
+        CHECK(read_bytes(save) == nand);  // the game's save is in place
+        CHECK(access((save + ".tmp").c_str(), F_OK) != 0);
+        // the user's bytes must still be recoverable in every session, byte for byte
+        CHECK(bytes_in_dir(d, user));
+        CHECK(read_bytes(kept) == user);
+    }
+
+    // A foreign file the setup never even looked at -- older than the NAND's copy, so the import gate is skipped --
+    // is still the export's to preserve: nothing may destroy it either.
+    const std::string save2 = d + "/other.public.sav";
+    const std::string user2(0x800, 'v');
+    CHECK(write_str(save2, user2));
+    for (int session = 1; session <= 3; session++) {
+        const std::string nand2(title_size, (char)('x' + session - 1));
+        CHECK(dsi_save_export_atomic(save2, title_size, [&](const std::string& tmp) { return write_str(tmp, nand2); }));
+        CHECK(read_bytes(save2) == nand2);
+        CHECK(bytes_in_dir(d, user2));
+    }
+    CHECK(read_bytes(save2 + ".rejected") == user2);
+
+    // A second foreign file, later, must not overwrite the copy already kept.
+    const std::string second(other, 'w');
+    CHECK(write_str(save, second));
+    std::string kept_as;
+    CHECK(dsi_save_export_atomic(
+        save, title_size, [&](const std::string& tmp) { return write_str(tmp, std::string(title_size, 'q')); },
+        &kept_as));
+    CHECK(kept_as == save + ".rejected.1");
+    CHECK(read_bytes(kept) == user);  // the first copy is untouched
+    CHECK(read_bytes(save + ".rejected.1") == second);
+
+    for (const char* n : {"/game.public.sav", "/game.public.sav.bak", "/game.public.sav.rejected",
+                          "/game.public.sav.rejected.1", "/other.public.sav", "/other.public.sav.bak",
+                          "/other.public.sav.rejected"})
+        unlink((d + n).c_str());
+    rmdir(d.c_str());
+}
+
 int main() {
     test_config();
     test_wifi_names();
     test_dns_frames();
     test_mic();
     test_ff_speed();
+    test_dsi_saves();
+    test_dsi_save_cycles();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;
