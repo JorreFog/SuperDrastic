@@ -1812,7 +1812,6 @@ struct MenuOpts {
     bool edge = true, fog = true;
     bool fps = false;  // kms.fps: the FPS counter
     int ff_speed = 2;  // kms.ff_speed: fast-forward's speed when the hotkey turns it on (2, 3 or 99, Max)
-    bool ff_off = false;  // live fast-forward is off (starts false: the row shows the saved speed at a relaunch)
 };
 static MenuOpts g_opts;
 static void opts_init(const Config& cfg, Display& dp) {
@@ -1834,14 +1833,13 @@ static void opts_init(const Config& cfg, Display& dp) {
     o.fog = cfg.flag("render.fog", true);
     o.fps = cfg.flag("kms.fps", false);
     o.ff_speed = ff_speed_of(cfg.str("kms.ff_speed", "2"));  // (ffspeed.h: "max" too, as save_opt writes it)
-    o.ff_off = false;  // fast-forward starts off, but the row shows the saved speed (not Off) at a launch
 }
 static void save_opt(const char* key, const std::string& v) {
     const char* data = getenv("BANANADS_DATA");
     set_kv(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", key, v, " = ");
 }
-// fast-forward at speed (0: off); the row then shows it (at a relaunch ff_off starts false, so the saved speed shows)
-static void ff_set(int speed) { g_ff = speed; g_opts.ff_off = speed == 0; }
+// fast-forward at speed (0: off): the row follows the live state, Off also naming the speed saved for the hotkey
+static void ff_set(int speed) { g_ff = speed; }
 // F + X: fast-forward on at the speed last chosen in the menu, or off
 static void ff_toggle() { ff_set(g_ff.load() ? 0 : g_opts.ff_speed); }
 // the rows: Shader, 3D effects (edge marking and fog, one row since the Cheats row came), FPS counter, Fast-forward
@@ -1854,11 +1852,16 @@ static int mh_opt_values(void*, int i) { return i == 0 ? (int)g_opts.shaders.siz
 static const char* mh_opt_value_name(void*, int i, int v) {
     if (i == 0) return v >= 0 && v < (int)g_opts.shaders.size() ? shader_label(g_opts.shaders[v]) : "?";
     if (i == 1) return v == 0 ? "Edge + fog" : v == 1 ? "Edge only" : v == 2 ? "Fog only" : "Off";
-    if (i == 3) return v == 1 ? "2x" : v == 2 ? "3x" : v == 3 ? "Max" : "Off";
+    if (i == 3) {
+        if (v) return ff_menu_name(v);
+        static char off[32];
+        snprintf(off, sizeof off, "Off (%s saved)", ff_menu_name(ff_menu_value(g_opts.ff_speed)));
+        return off;
+    }
     return v ? "On" : "Off";
 }
 static int mh_opt_get(void*, int i) {
-    if (i == 3) return ff_menu_value(g_opts.ff_speed, g_opts.ff_off);  // the saved speed, not the live hotkey
+    if (i == 3) return ff_menu_value(g_ff.load());  // live: Off until the hotkey or the row turns it on
     if (i == 1) return g_opts.edge ? (g_opts.fog ? 0 : 1) : (g_opts.fog ? 2 : 3);
     return i == 0 ? g_opts.shader : g_opts.fps;
 }

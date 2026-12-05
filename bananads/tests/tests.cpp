@@ -229,19 +229,25 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
-// the in-game Fast-forward row: Off, 2x, 3x, Max (frontend_kms mh_opt_get/mh_opt_set)
+// the in-game Fast-forward row: live Off, 2x, 3x, Max, with the saved speed named while Off
+// (frontend_kms mh_opt_get/mh_opt_set)
 static void test_ff_menu() {
-    // a relaunch: kms.ff_speed was saved, and the row shows it even though fast-forward is off until the hotkey
-    CHECK(ff_menu_value(ff_speed_of("2"), false) == 1);
-    CHECK(ff_menu_value(ff_speed_of("3"), false) == 2);
-    CHECK(ff_menu_value(ff_speed_of("max"), false) == 3);
-    // Off: the row shows it while fast-forward is off, but the saved speed stays for the next start
-    CHECK(ff_menu_value(ff_speed_of("max"), true) == 0);
-    // every row value sets the speed it names, and reads back as itself
-    for (int v = 0; v < 4; v++) {
+    // at a relaunch fast-forward is off, so the row says Off (the saved speed is the Off label)
+    CHECK(ff_menu_value(0) == 0);
+    CHECK(strcmp(ff_menu_name(ff_menu_value(0)), "Off") == 0);
+    // the hotkey or the row turns it on: the row follows the live speed
+    CHECK(ff_menu_value(ff_speed_of("2")) == 1);
+    CHECK(ff_menu_value(ff_speed_of("3")) == 2);
+    CHECK(ff_menu_value(ff_speed_of("max")) == 3);
+    // every row value sets the speed it names, and reads back as itself while on
+    for (int v = 1; v < 4; v++) {
         const int speed = ff_menu_speed(v);
-        CHECK(ff_menu_value(speed, v == 0) == v);
+        CHECK(ff_menu_value(speed) == v);
     }
+    // Off's parenthesised label names the speed kept for the next launch and the hotkey
+    CHECK(strcmp(ff_menu_name(1), "2x") == 0);
+    CHECK(strcmp(ff_menu_name(2), "3x") == 0);
+    CHECK(strcmp(ff_menu_name(3), "Max") == 0);
     CHECK(ff_menu_speed(0) == 0);
     CHECK(ff_menu_speed(1) == 2);
     CHECK(ff_menu_speed(2) == 3);
