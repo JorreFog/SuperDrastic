@@ -74,6 +74,9 @@
 #include "cheats.h"
 #include "screenshot.h"
 #include "menu.h"
+extern "C" {
+#include "lang.h"  // (the menu's language: lang_tr / lang_keep, C linkage as menu.c has them)
+}
 #include "prof.h"
 #include "ra.h"
 #include "companion.h"
@@ -1851,14 +1854,17 @@ static int mh_opt_values(void*, int i) { return i == 0 ? (int)g_opts.shaders.siz
 static const char* mh_opt_value_name(void*, int i, int v) {
     if (i == 0) return v >= 0 && v < (int)g_opts.shaders.size() ? shader_label(g_opts.shaders[v]) : "?";
     if (i == 1) return v == 0 ? "Edge + fog" : v == 1 ? "Edge only" : v == 2 ? "Fog only" : "Off";
-    if (i == 3) return v == 1 ? "2x" : v == 2 ? "3x" : v == 3 ? "Max" : "Off";
+    if (i == 3) {  // the live state, and, while it is off, the speed saved for the next launch
+        static char label[FF_MENU_LABEL_MAX];
+        // (the line is built at runtime, so it is looked up here: as a whole, else from its pieces -- the menu's own
+        // lookup of the value name then leaves it alone)
+        ff_menu_label_tr(label, sizeof label, ff_speeds, v, g_opts.ff_speed, lang_tr, lang_keep);
+        return label;
+    }
     return v ? "On" : "Off";
 }
 static int mh_opt_get(void*, int i) {
-    if (i == 3) {
-        const int f = g_ff.load();
-        return f == 2 ? 1 : f == 3 ? 2 : f ? 3 : 0;
-    }
+    if (i == 3) return ff_menu_value(ff_speeds, g_ff.load());  // live: Off until the hotkey or the row turns it on
     if (i == 1) return g_opts.edge ? (g_opts.fog ? 0 : 1) : (g_opts.fog ? 2 : 3);
     return i == 0 ? g_opts.shader : g_opts.fps;
 }
@@ -1878,11 +1884,12 @@ static void mh_opt_set(void* c, int i, int v) {
         g_opts.fps = v != 0;
         save_opt("kms.fps", v ? "on" : "off");
     } else if (i == 3) {
-        if (v < 0 || v > 3) return;
-        g_ff = ff_speeds[v];  // (on for this game only; the speed is kept for the hotkey)
-        if (v) {
-            g_opts.ff_speed = ff_speeds[v];
-            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(ff_speeds[v]));
+        if (v < 0 || v >= (int)(sizeof ff_speeds / sizeof *ff_speeds)) return;
+        const FfChoice choice = ff_menu_choose(ff_speeds, v);
+        g_ff = choice.speed;  // (on for this game only; the speed is kept for the hotkey)
+        if (choice.save) {  // (Off only stops fast-forward for this game: the speed stays saved)
+            g_opts.ff_speed = choice.save;
+            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(choice.save));
         }
     } else if (i == 1) {
         if (v < 0 || v > 3) return;

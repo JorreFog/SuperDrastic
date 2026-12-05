@@ -294,7 +294,9 @@ endif()
 
 # Host tests: no ROM needed (tests/tests.cpp).
 enable_testing()
-add_executable(bananads-tests tests/tests.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+# (src/lang.c: the in-game menu's language, for the Fast-forward row's label -- it is built at runtime, so it
+# has to be looked up here rather than by the menu)
+add_executable(bananads-tests tests/tests.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp src/lang.c)
 target_include_directories(bananads-tests PRIVATE src)
 target_link_libraries(bananads-tests PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 add_test(NAME host COMMAND bananads-tests)

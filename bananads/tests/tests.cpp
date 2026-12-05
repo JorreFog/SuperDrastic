@@ -4,10 +4,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "ffspeed.h"
+extern "C" {
+#include "lang.h"  // (the menu's language, as menu.c has it)
+}
 #include "mic.h"
 #include "wifi.h"
 
@@ -229,12 +235,180 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
+// the in-game Fast-forward row: the live state (Off, 2x, 3x, Max) and, while it is off, the speed saved for
+// the next launch and for the hotkey (frontend_kms mh_opt_get / mh_opt_value_name / mh_opt_set, through ffspeed.h)
+static void test_ff_menu() {
+    static const int speeds[4] = {0, 2, 3, 99};  // the menu's Fast-forward values: Off, 2x, 3x, Max
+    char label[32];
+    // at a relaunch fast-forward is off: the row is Off, not the saved speed
+    CHECK(ff_menu_value(speeds, 0) == 0);
+    CHECK(ff_menu_value(speeds, speeds[3]) == 3);  // (Max is a value of the row, so the menu can still pick it)
+    CHECK(ff_menu_value(speeds, 0) != ff_menu_value(speeds, speeds[3]));  // (the row is not the saved speed yet)
+    CHECK(ff_menu_value(speeds, ff_speed_of("max")) == 3);  // (the saved "max" is the row's Max)
+    // while it is off, the label names the speed saved for the next launch and for the hotkey
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[3]);
+    CHECK(strcmp(label, "Off (Max saved)") == 0);
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[1]);
+    CHECK(strcmp(label, "Off (2x saved)") == 0);
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[2]);
+    CHECK(strcmp(label, "Off (3x saved)") == 0);
+    // the hotkey or the row turns it on: the row follows the live speed
+    CHECK(ff_menu_value(speeds, speeds[1]) == 1);
+    CHECK(ff_menu_value(speeds, speeds[2]) == 2);
+    CHECK(ff_menu_value(speeds, speeds[3]) == 3);
+    ff_menu_label(label, sizeof label, speeds, 1, speeds[3]);
+    CHECK(strcmp(label, "2x") == 0);
+    ff_menu_label(label, sizeof label, speeds, 2, speeds[3]);
+    CHECK(strcmp(label, "3x") == 0);
+    ff_menu_label(label, sizeof label, speeds, 3, speeds[3]);
+    CHECK(strcmp(label, "Max") == 0);
+    // after a toggle-off (F + X, or R2 let go) the live state is off again: the same label as at a relaunch
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[3]);
+    CHECK(strcmp(label, "Off (Max saved)") == 0);
+    // the row's values: Off, 2x, 3x, Max, and the speed each one fast-forwards at
+    CHECK(ff_menu_speed(speeds, 0) == 0);
+    CHECK(ff_menu_speed(speeds, 1) == 2);
+    CHECK(ff_menu_speed(speeds, 2) == 3);
+    CHECK(ff_menu_speed(speeds, 3) == 99);
+    char name[16];
+    ff_menu_name(name, sizeof name, speeds, 0);
+    CHECK(strcmp(name, "Off") == 0);
+    ff_menu_name(name, sizeof name, speeds, 1);
+    CHECK(strcmp(name, "2x") == 0);
+    ff_menu_name(name, sizeof name, speeds, 2);
+    CHECK(strcmp(name, "3x") == 0);
+    ff_menu_name(name, sizeof name, speeds, 3);
+    CHECK(strcmp(name, "Max") == 0);
+    // every value fast-forwards at the speed it names, and reads back as itself
+    for (int v = 1; v < 4; v++) CHECK(ff_menu_value(speeds, ff_menu_speed(speeds, v)) == v);
+    // choosing a speed fast-forwards at it and saves it for the next launch; choosing Off only stops fast-forward for
+    // this game, so the speed that is saved stays saved
+    const FfChoice max = ff_menu_choose(speeds, 3);
+    CHECK(max.speed == 99 && max.save == 99);
+    const FfChoice three = ff_menu_choose(speeds, 2);
+    CHECK(three.speed == 3 && three.save == 3);
+    const FfChoice off = ff_menu_choose(speeds, 0);
+    CHECK(off.speed == 0 && off.save == 0);
+}
+
+// the row's label in a language: it is built at runtime, so no table can hold it; it is looked up as a whole, else
+// from its pieces, and the menu's own lookup of the value name must then leave the finished line alone. lang_init
+// loads a language once per process, so each language runs in a child. `back` gets what the menu's lookup
+// (lang_tr of the value name, menu.c) gives back for the label.
+static bool label_in_language(const char* dir, const char* code, int value, int saved, char* out, size_t n,
+                              char* back, size_t nb) {
+    int fds[2];
+    if (pipe(fds) != 0) return false;
+    const pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return false; }
+    if (pid == 0) {
+        close(fds[0]);
+        setenv("BANANA_LANGUAGE", code, 1);
+        setenv("BANANA_LANG_DIR", dir, 1);
+        lang_init("bananads");
+        static const int speeds[4] = {0, 2, 3, 99};
+        char label[FF_MENU_LABEL_MAX], buf[2 * FF_MENU_LABEL_MAX + 4];
+        ff_menu_label_tr(label, sizeof label, speeds, value, saved, lang_tr, lang_keep);
+        const int len = snprintf(buf, sizeof buf, "%s\n%s\n", label, lang_tr(label));
+        if (len > 0 && write(fds[1], buf, (size_t)len) < 0) {}
+        _exit(0);
+    }
+    close(fds[1]);
+    char buf[2 * FF_MENU_LABEL_MAX + 4] = {0};
+    const ssize_t got = read(fds[0], buf, sizeof buf - 1);
+    close(fds[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (got <= 0) return false;
+    char* nl = strchr(buf, '\n');
+    if (!nl) return false;
+    *nl = 0;
+    char* second = nl + 1;
+    if (char* nl2 = strchr(second, '\n')) *nl2 = 0;
+    snprintf(out, n, "%s", buf);
+    snprintf(back, nb, "%s", second);
+    return true;
+}
+
+static bool write_text_file(const std::string& path, const std::string& text) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    return fclose(f) == 0 && ok;
+}
+
+// R065: no language may be left with an English Fast-forward row. The row's label is built at runtime ("Off (Max
+// saved)"), which no table holds, so it is looked up here: as a whole when a language has a row for it, else from its
+// pieces -- and the words the row is built from ("Off", "Max") are in every language's table.
+static void test_ff_menu_language() {
+    char dir_tmpl[] = "/tmp/bananads-lang-XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    CHECK(dir != nullptr);
+    if (!dir) return;
+    const std::string d = dir;
+    // a row for the composed line in a language whose words run long: the line is drawn whole, not cut short
+    CHECK(write_text_file(d + "/ww.tsv", "bananads\t\tOff\tВыкл\nbananads\t\tMax\tМакс\n"
+                                         "bananads\t\tOff (%s saved)\tВыкл (сохранена скорость %s)\n"));
+    // an exact row for the English line, and no pattern
+    CHECK(write_text_file(d + "/vv.tsv",
+                          "bananads\t\tOff\tVVOFF\nbananads\t\tMax\tVVMAX\nbananads\t\tOff (Max saved)\tVVWHOLE\n"));
+    // a language with the two words the row is built from and no row for the composed line: every language today
+    CHECK(write_text_file(d + "/zz.tsv", "bananads\t\tOff\tZZOFF\nbananads\t\tMax\tZZMAX\n"));
+    // a language that has a row for the composed line, as a pattern (one row translates every saved speed)
+    CHECK(write_text_file(d + "/yy.tsv",
+                          "bananads\t\tOff\tYYOFF\nbananads\t\tMax\tYYMAX\nbananads\t\tOff (%s saved)\tYYOFF %s YYSAVED\n"));
+    // a language whose own words, put together, would match a row of its own if the finished line were looked up
+    // again: a line the frontend composed is drawn as it is
+    CHECK(write_text_file(d + "/xx.tsv",
+                          "bananads\t\tOff\tXXOFF\nbananads\t\tMax\tXXMAX\nbananads\t\tXXOFF (%s)\tXXROW %s XXEND\n"));
+
+    char label[64], back[64];
+    // English: the line as it is
+    CHECK(label_in_language(d.c_str(), "en", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "Off (Max saved)") == 0);
+    // a language with the words but no row for the line: both translated, no English word left in the row
+    CHECK(label_in_language(d.c_str(), "zz", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "ZZOFF (ZZMAX)") == 0);
+    CHECK(strstr(label, "saved") == nullptr);
+    CHECK(strcmp(back, label) == 0);  // the menu's own lookup gives the finished line back unchanged
+    // at another saved speed too; and a live value is one piece, which the menu translates itself
+    CHECK(label_in_language(d.c_str(), "zz", 0, 2, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "ZZOFF (2x)") == 0);
+    CHECK(label_in_language(d.c_str(), "zz", 3, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "Max") == 0);
+    CHECK(strcmp(back, "ZZMAX") == 0);
+    // a language with a row for the line: one piece, and the saved speed's name in the language fills it in
+    CHECK(label_in_language(d.c_str(), "yy", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "YYOFF YYMAX YYSAVED") == 0);  // the speed's name in the language, not the English "Max"
+    CHECK(strcmp(back, label) == 0);
+    CHECK(label_in_language(d.c_str(), "yy", 0, 2, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "YYOFF 2x YYSAVED") == 0);  // a name with no translation fills the row as it is
+    CHECK(label_in_language(d.c_str(), "ww", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "Выкл (сохранена скорость Макс)") == 0);
+    CHECK(strcmp(back, label) == 0);
+    CHECK(label_in_language(d.c_str(), "vv", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "VVWHOLE") == 0);
+    // the finished line is not looked up again: a row that would match it must not rewrite what the row shows
+    CHECK(label_in_language(d.c_str(), "xx", 0, 99, label, sizeof label, back, sizeof back));
+    CHECK(strcmp(label, "XXOFF (XXMAX)") == 0);
+    CHECK(strcmp(back, label) == 0);
+
+    unlink((d + "/zz.tsv").c_str());
+    unlink((d + "/yy.tsv").c_str());
+    unlink((d + "/xx.tsv").c_str());
+    unlink((d + "/ww.tsv").c_str());
+    unlink((d + "/vv.tsv").c_str());
+    rmdir(d.c_str());
+}
+
 int main() {
     test_config();
     test_wifi_names();
     test_dns_frames();
     test_mic();
     test_ff_speed();
+    test_ff_menu();
+    test_ff_menu_language();
     if (fails) {
         fprintf(stderr, "%d check(s) failed\n", fails);
         return 1;
