@@ -229,29 +229,60 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("fast") == 2);
 }
 
-// the in-game Fast-forward row: live Off, 2x, 3x, Max, with the saved speed named while Off
-// (frontend_kms mh_opt_get/mh_opt_set)
+// the in-game Fast-forward row: the live state (Off, 2x, 3x, Max) and, while it is off, the speed saved for
+// the next launch and for the hotkey (frontend_kms mh_opt_get / mh_opt_value_name / mh_opt_set, through ffspeed.h)
 static void test_ff_menu() {
-    // at a relaunch fast-forward is off, so the row says Off (the saved speed is the Off label)
-    CHECK(ff_menu_value(0) == 0);
-    CHECK(strcmp(ff_menu_name(ff_menu_value(0)), "Off") == 0);
+    static const int speeds[4] = {0, 2, 3, 99};  // the menu's Fast-forward values: Off, 2x, 3x, Max
+    char label[32];
+    // at a relaunch fast-forward is off: the row is Off, not the saved speed
+    CHECK(ff_menu_value(speeds, 0) == 0);
+    CHECK(ff_menu_value(speeds, speeds[3]) == 3);  // (Max is a value of the row, so the menu can still pick it)
+    CHECK(ff_menu_value(speeds, 0) != ff_menu_value(speeds, speeds[3]));  // (the row is not the saved speed yet)
+    CHECK(ff_menu_value(speeds, ff_speed_of("max")) == 3);  // (the saved "max" is the row's Max)
+    // while it is off, the label names the speed saved for the next launch and for the hotkey
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[3]);
+    CHECK(strcmp(label, "Off (Max saved)") == 0);
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[1]);
+    CHECK(strcmp(label, "Off (2x saved)") == 0);
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[2]);
+    CHECK(strcmp(label, "Off (3x saved)") == 0);
     // the hotkey or the row turns it on: the row follows the live speed
-    CHECK(ff_menu_value(ff_speed_of("2")) == 1);
-    CHECK(ff_menu_value(ff_speed_of("3")) == 2);
-    CHECK(ff_menu_value(ff_speed_of("max")) == 3);
-    // every row value sets the speed it names, and reads back as itself while on
-    for (int v = 1; v < 4; v++) {
-        const int speed = ff_menu_speed(v);
-        CHECK(ff_menu_value(speed) == v);
-    }
-    // Off's parenthesised label names the speed kept for the next launch and the hotkey
-    CHECK(strcmp(ff_menu_name(1), "2x") == 0);
-    CHECK(strcmp(ff_menu_name(2), "3x") == 0);
-    CHECK(strcmp(ff_menu_name(3), "Max") == 0);
-    CHECK(ff_menu_speed(0) == 0);
-    CHECK(ff_menu_speed(1) == 2);
-    CHECK(ff_menu_speed(2) == 3);
-    CHECK(ff_menu_speed(3) == 99);
+    CHECK(ff_menu_value(speeds, speeds[1]) == 1);
+    CHECK(ff_menu_value(speeds, speeds[2]) == 2);
+    CHECK(ff_menu_value(speeds, speeds[3]) == 3);
+    ff_menu_label(label, sizeof label, speeds, 1, speeds[3]);
+    CHECK(strcmp(label, "2x") == 0);
+    ff_menu_label(label, sizeof label, speeds, 2, speeds[3]);
+    CHECK(strcmp(label, "3x") == 0);
+    ff_menu_label(label, sizeof label, speeds, 3, speeds[3]);
+    CHECK(strcmp(label, "Max") == 0);
+    // after a toggle-off (F + X, or R2 let go) the live state is off again: the same label as at a relaunch
+    ff_menu_label(label, sizeof label, speeds, 0, speeds[3]);
+    CHECK(strcmp(label, "Off (Max saved)") == 0);
+    // the row's values: Off, 2x, 3x, Max, and the speed each one fast-forwards at
+    CHECK(ff_menu_speed(speeds, 0) == 0);
+    CHECK(ff_menu_speed(speeds, 1) == 2);
+    CHECK(ff_menu_speed(speeds, 2) == 3);
+    CHECK(ff_menu_speed(speeds, 3) == 99);
+    char name[16];
+    ff_menu_name(name, sizeof name, speeds, 0);
+    CHECK(strcmp(name, "Off") == 0);
+    ff_menu_name(name, sizeof name, speeds, 1);
+    CHECK(strcmp(name, "2x") == 0);
+    ff_menu_name(name, sizeof name, speeds, 2);
+    CHECK(strcmp(name, "3x") == 0);
+    ff_menu_name(name, sizeof name, speeds, 3);
+    CHECK(strcmp(name, "Max") == 0);
+    // every value fast-forwards at the speed it names, and reads back as itself
+    for (int v = 1; v < 4; v++) CHECK(ff_menu_value(speeds, ff_menu_speed(speeds, v)) == v);
+    // choosing a speed fast-forwards at it and saves it for the next launch; choosing Off only stops fast-forward for
+    // this game, so the speed that is saved stays saved
+    const FfChoice max = ff_menu_choose(speeds, 3);
+    CHECK(max.speed == 99 && max.save == 99);
+    const FfChoice three = ff_menu_choose(speeds, 2);
+    CHECK(three.speed == 3 && three.save == 3);
+    const FfChoice off = ff_menu_choose(speeds, 0);
+    CHECK(off.speed == 0 && off.save == 0);
 }
 
 int main() {

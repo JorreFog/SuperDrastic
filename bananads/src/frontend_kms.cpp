@@ -1834,14 +1834,13 @@ static void opts_init(const Config& cfg, Display& dp) {
     o.fps = cfg.flag("kms.fps", false);
     o.ff_speed = ff_speed_of(cfg.str("kms.ff_speed", "2"));  // (ffspeed.h: "max" too, as save_opt writes it)
 }
+static const int ff_speeds[4] = {0, 2, 3, 99};  // the menu's Fast-forward values: Off, 2x, 3x, Max
 static void save_opt(const char* key, const std::string& v) {
     const char* data = getenv("BANANADS_DATA");
     set_kv(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", key, v, " = ");
 }
-// fast-forward at speed (0: off): the row follows the live state, Off also naming the speed saved for the hotkey
-static void ff_set(int speed) { g_ff = speed; }
 // F + X: fast-forward on at the speed last chosen in the menu, or off
-static void ff_toggle() { ff_set(g_ff.load() ? 0 : g_opts.ff_speed); }
+static void ff_toggle() { g_ff = g_ff.load() ? 0 : g_opts.ff_speed; }
 // the rows: Shader, 3D effects (edge marking and fog, one row since the Cheats row came), FPS counter, Fast-forward
 static int mh_opt_count(void*) { return 4; }
 static const char* mh_opt_label(void*, int i) {
@@ -1852,16 +1851,15 @@ static int mh_opt_values(void*, int i) { return i == 0 ? (int)g_opts.shaders.siz
 static const char* mh_opt_value_name(void*, int i, int v) {
     if (i == 0) return v >= 0 && v < (int)g_opts.shaders.size() ? shader_label(g_opts.shaders[v]) : "?";
     if (i == 1) return v == 0 ? "Edge + fog" : v == 1 ? "Edge only" : v == 2 ? "Fog only" : "Off";
-    if (i == 3) {
-        if (v) return ff_menu_name(v);
-        static char off[32];
-        snprintf(off, sizeof off, "Off (%s saved)", ff_menu_name(ff_menu_value(g_opts.ff_speed)));
-        return off;
+    if (i == 3) {  // the live state, and, while it is off, the speed saved for the next launch
+        static char label[32];
+        ff_menu_label(label, sizeof label, ff_speeds, v, g_opts.ff_speed);
+        return label;
     }
     return v ? "On" : "Off";
 }
 static int mh_opt_get(void*, int i) {
-    if (i == 3) return ff_menu_value(g_ff.load());  // live: Off until the hotkey or the row turns it on
+    if (i == 3) return ff_menu_value(ff_speeds, g_ff.load());  // live: Off until the hotkey or the row turns it on
     if (i == 1) return g_opts.edge ? (g_opts.fog ? 0 : 1) : (g_opts.fog ? 2 : 3);
     return i == 0 ? g_opts.shader : g_opts.fps;
 }
@@ -1881,12 +1879,12 @@ static void mh_opt_set(void* c, int i, int v) {
         g_opts.fps = v != 0;
         save_opt("kms.fps", v ? "on" : "off");
     } else if (i == 3) {
-        if (v < 0 || v > 3) return;
-        const int speed = ff_menu_speed(v);
-        ff_set(speed);  // (on for this game only; the speed is kept for the hotkey)
-        if (v) {
-            g_opts.ff_speed = speed;
-            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(speed));
+        if (v < 0 || v >= (int)(sizeof ff_speeds / sizeof *ff_speeds)) return;
+        const FfChoice choice = ff_menu_choose(ff_speeds, v);
+        g_ff = choice.speed;  // (on for this game only; the speed is kept for the hotkey)
+        if (choice.save) {  // (Off only stops fast-forward for this game: the speed stays saved)
+            g_opts.ff_speed = choice.save;
+            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(choice.save));
         }
     } else if (i == 1) {
         if (v < 0 || v > 3) return;
@@ -2547,7 +2545,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         }
         if (ff_held) {  // (R2's release went to the menu)
             ff_held = false;
-            ff_set(0);
+            g_ff = 0;
         }
         {
             std::lock_guard<std::mutex> l(pm);
@@ -2706,10 +2704,10 @@ int run_kms(Emu& emu, const Config& cfg) {
                     }
                     if (x.code == BTN_TR2) {  // R2 held: fast-forward while it's down, at the F + X toggle's speed
                         if (x.value && !g_ff.load()) {
-                            ff_set(g_opts.ff_speed);
+                            g_ff = g_opts.ff_speed;
                             ff_held = true;
                         } else if (!x.value && ff_held) {
-                            ff_set(0);
+                            g_ff = 0;
                             ff_held = false;
                         }
                         continue;

@@ -2,9 +2,13 @@
 // in-game menu's Fast-forward row saves for Max) / any number over 3 = 99, as fast as it goes. Anything else: 2.
 // (It was read with Config::num, which takes "max" for no number: Max came back as 2x at the next start.)
 //
-// The menu row shows the live state (Off, 2x, 3x, Max) and, when off, the speed saved for the next launch and the
-// hotkey: Off only stops fast-forward for this game; the speed stays saved.
+// The menu row shows the live state (Off, 2x, 3x, Max) and, while it is off, the speed saved for the next launch and
+// for the hotkey: Off only stops fast-forward for this game; the speed stays saved.
+//
+// The row's values are the menu's own table's indexes (frontend_kms.cpp's ff_speeds: Off, 2x, 3x, Max), so the row's
+// value and the speed it fast-forwards at always agree.
 #pragma once
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -17,9 +21,39 @@ inline int ff_speed_of(const std::string& v) {
     return n == 3 ? 3 : n > 3 ? 99 : 2;
 }
 // The row's value (Off, 2x, 3x, Max) -> the speed to fast-forward at (0: Off)
-inline int ff_menu_speed(int v) { return v == 1 ? 2 : v == 2 ? 3 : v == 3 ? 99 : 0; }
+inline int ff_menu_speed(const int (&speeds)[4], int v) { return speeds[v]; }
 // the live speed -> the row's value: Off while fast-forward is off
-inline int ff_menu_value(int speed) { return speed == 2 ? 1 : speed == 3 ? 2 : speed > 3 ? 3 : 0; }
-// the row's value -> its name, for the row and for Off's saved-speed label
-inline const char* ff_menu_name(int v) { return v == 1 ? "2x" : v == 2 ? "3x" : v == 3 ? "Max" : "Off"; }
+inline int ff_menu_value(const int (&speeds)[4], int speed) {
+    if (!speed) return 0;
+    for (int v = 1; v < (int)(sizeof speeds / sizeof *speeds); v++)
+        if (speeds[v] == speed) return v;
+    return 3;  // any other speed: as fast as it goes (Max)
+}
+// the row's value -> its name: Off, 2x, 3x, Max
+inline void ff_menu_name(char* buf, size_t n, const int (&speeds)[4], int v) {
+    if (!v) snprintf(buf, n, "Off");
+    else if (speeds[v] > 3) snprintf(buf, n, "Max");
+    else snprintf(buf, n, "%dx", speeds[v]);
+}
+// the row's label: the value's name, or, while fast-forward is off, the speed saved for the next launch
+inline void ff_menu_label(char* buf, size_t n, const int (&speeds)[4], int value, int saved_speed) {
+    if (value) {
+        ff_menu_name(buf, n, speeds, value);
+        return;
+    }
+    char name[16];
+    ff_menu_name(name, sizeof name, speeds, ff_menu_value(speeds, saved_speed));
+    snprintf(buf, n, "Off (%s saved)", name);
+}
+// what the row's new value does: the speed to fast-forward at, and the speed to save for the next launch (0: keep the
+// saved one: Off only stops fast-forward for this game, so the speed that is saved stays saved)
+struct FfChoice {
+    int speed;  // the speed to fast-forward at (0: off)
+    int save;   // the speed to save for the next launch (0: keep the saved one)
+};
+inline FfChoice ff_menu_choose(const int (&speeds)[4], int v) {
+    FfChoice choice{ff_menu_speed(speeds, v), 0};
+    if (v) choice.save = choice.speed;
+    return choice;
+}
 }  // namespace bananads
